@@ -10,7 +10,36 @@ set(MUJOCO_LIB_DIR "${CMAKE_SOURCE_DIR}/third_party/mujoco-2.3.2/lib")
 set(fmt_DIR /home/shield/mambaforge/lib/cmake/fmt)
 set(spdlog_DIR /usr/lib/x86_64-linux-gnu/cmake/spdlog)
 
+find_package(Eigen3 REQUIRED)
+add_executable(quintic_3d examples/insat/opt/Quintic3d.cpp)
+target_include_directories(quintic_3d PRIVATE include)
+target_link_libraries(quintic_3d PRIVATE Eigen3::Eigen)
+
+add_executable(run_insat_nav_3d
+    examples/insat/quadrotor_3d/run_insat_nav_3d.cpp
+    src/common/State.cpp src/common/Edge.cpp src/common/insat/InsatEdge.cpp
+    src/planners/Planner.cpp src/planners/insat/InsatPlanner.cpp)
+target_include_directories(run_insat_nav_3d PRIVATE include)
+target_compile_definitions(run_insat_nav_3d PRIVATE INSAT_2D_ONLY)
+target_link_libraries(run_insat_nav_3d PRIVATE Eigen3::Eigen pthread)
+
 find_package(OpenCV REQUIRED)
+option(INSAT_2D_ONLY "Build the sampled 2D example without Drake or SBPL" OFF)
+if(INSAT_2D_ONLY)
+    find_package(Eigen3 REQUIRED)
+    add_executable(run_insat_nav_2d
+        examples/insat/robot_nav_2d/run_insat_nav_2d.cpp
+        examples/insat/robot_nav_2d/InsatNav2dActions.cpp
+        src/common/State.cpp src/common/Edge.cpp src/common/insat/InsatEdge.cpp
+        src/planners/Planner.cpp src/planners/GepasePlanner.cpp src/planners/EpasePlanner.cpp
+        src/planners/insat/InsatPlanner.cpp src/planners/insat/PinsatPlanner.cpp
+        src/planners/insat/opt/DummyOpt.cpp)
+    target_include_directories(run_insat_nav_2d PRIVATE include)
+    target_compile_definitions(run_insat_nav_2d PRIVATE INSAT_2D_ONLY)
+    target_link_libraries(run_insat_nav_2d PRIVATE Eigen3::Eigen ${OpenCV_LIBRARIES} pthread)
+    return()
+endif()
+
 find_package(SBPL REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(drake REQUIRED)

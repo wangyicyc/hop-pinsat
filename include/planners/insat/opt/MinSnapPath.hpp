@@ -1,0 +1,738 @@
+#pragma once
+
+#include <planners/insat/opt/QuinticPath.hpp>
+#include <Eigen/Cholesky>
+#include <Eigen/Dense>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+namespace ps
+{
+    // Closed-form equality-constrained Minimum-Snap QP (degree 7, C^3 continuous).
+    // Minimizes sum_k \int_0^{T_k} ||p_k^{(4)}(t)||^2 dt over fixed waypoint positions
+    // and optional prescribed waypoint accelerations/heading-aligned crossing velocities,
+    // with free interior derivatives solved via Eigen LDLT.
+    template<int Dim = 3>
+    class MinSnapPath
+    {
+    public:
+        using Point = Eigen::Matrix<double, Dim, 1>;
+        using Coeffs = Eigen::Matrix<double, 8, Dim>;
+
+    private:
+        std::vector<Point> knots_;
+        std::vector<double> durations_;
+        std::vector<bool> fix_accel_;
+        std::vector<Point> fixed_accel_;
+        std::vector<double> yaws_;
+        size_t via_ = 0;
+        double spacing_ = 0.5;
+        bool multi_waypoint_ = false;
+        bool constrain_normal_velocity_ = false;
+        Point start_velocity_ = Point::Zero();
+        Point goal_velocity_ = Point::Zero();
+
+        Eigen::VectorXd d0_;       // Fixed part of flattened [p_i, v_i, a_i, j_i] vector (size 4*Dim*n)
+        Eigen::VectorXd delta_d_;  // Optimal free part M * z_P^* (size 4*Dim*n)
+        std::vector<Coeffs> coeffs_;
+        double snap_integral_ = 0.0;
+        double jerk_integral_ = 0.0;
+        double prefix_snap_ = 0.0;
+        double prefix_duration_ = 0.0;
+        bool solved_ = false;
+
+        static double binom(int n, int k)
+        {
+            if (k < 0 || k > n) return 0.0;
+            if (k == 0 || k == n) return 1.0;
+            double res = 1.0;
+            for (int i = 1; i <= k; ++i)
+                res = res * double(n - k + i) / double(i);
+            return res;
+        }
+
+        // Exact continuous-time upper bound on ||sum_{m=0}^Order b_m u^m|| for u in [0, 1]
+        // via conversion from monomial basis to Bernstein/Bezier control points.
+        template<int Order>
+        static double bezierMaxNorm(const std::array<Point, Order + 1>& mono)
+        {
+            double best = 0.0;
+            for (int r = 0; r <= Order; ++r)
+            {
+                Point ctrl = Point::Zero();
+                for (int m = 0; m <= r; ++m)
+                    ctrl += (binom(r, m) / binom(Order, m)) * mono[m];
+                best = std::max(best, ctrl.norm());
+            }
+            return best;
+        }
+
+        static double segmentSpeedBound(const Coeffs& c, double T)
+        {
+            double vmax = 0.0;
+            for (int j = 0; j <= 16; ++j)
+                vmax = std::max(vmax, evalDeriv(c, j / 16.0, T, 1).norm());
+            return std::max(vmax, 1e-3);
+        }
+
+        // Tight, continuous-time rigorous upper bounds over [0, T] combining dense sample
+        // maxima with cubic-snap Bernstein convex-hull Taylor remainders over dt = T / steps.
+        static double segmentSnapBound(const Coeffs& c, double T)
+        {
+            std::array<Point, 4> s_mono;
+            const double invT4 = 1.0 / (T * T * T * T);
+            for (int m = 0; m <= 3; ++m)
+                s_mono[m] = double((m + 4) * (m + 3) * (m + 2) * (m + 1)) * invT4 * c.row(m + 4).transpose();
+            return bezierMaxNorm<3>(s_mono);
+        }
+
+        static Eigen::Matrix<double, 8, 8> normalizedSnapGram()
+        {
+            Eigen::Matrix<double, 8, 8> Q = Eigen::Matrix<double, 8, 8>::Zero();
+            for (int i = 4; i < 8; ++i)
+            {
+                const double fi = double(i) * (i - 1) * (i - 2) * (i - 3);
+                for (int j = 4; j < 8; ++j)
+                {
+                    const double fj = double(j) * (j - 1) * (j - 2) * (j - 3);
+                    Q(i, j) = fi * fj / double(i + j - 7);
+                }
+            }
+            return Q;
+        }
+
+        static Eigen::Matrix<double, 8, 8> normalizedJerkGram()
+        {
+            Eigen::Matrix<double, 8, 8> Q = Eigen::Matrix<double, 8, 8>::Zero();
+            for (int i = 3; i < 8; ++i)
+            {
+                const double fi = double(i) * (i - 1) * (i - 2);
+                for (int j = 3; j < 8; ++j)
+                {
+                    const double fj = double(j) * (j - 1) * (j - 2);
+                    Q(i, j) = fi * fj / double(i + j - 5);
+                }
+            }
+            return Q;
+        }
+
+        static Eigen::Matrix<double, 8, 8> endpointMap(double T)
+        {
+            Eigen::Matrix<double, 8, 8> A = Eigen::Matrix<double, 8, 8>::Zero();
+            const double invT = 1.0 / T;
+            const double invT2 = invT * invT;
+            const double invT3 = invT2 * invT;
+            A(0, 0) = 1.0;
+            A(1, 1) = invT;
+            A(2, 2) = 2.0 * invT2;
+            A(3, 3) = 6.0 * invT3;
+            for (int j = 0; j < 8; ++j)
+            {
+                A(4, j) = 1.0;
+                if (j >= 1) A(5, j) = double(j) * invT;
+                if (j >= 2) A(6, j) = double(j * (j - 1)) * invT2;
+                if (j >= 3) A(7, j) = double(j * (j - 1) * (j - 2)) * invT3;
+            }
+            return A;
+        }
+
+        static Point evalDeriv(const Coeffs& c, double u, double T, int order)
+        {
+            Point val = Point::Zero();
+            double scale = 1.0;
+            for (int o = 0; o < order; ++o)
+                scale /= T;
+            double upow = 1.0;
+            for (int j = order; j < 8; ++j)
+            {
+                double factor = 1.0;
+                for (int o = 0; o < order; ++o)
+                    factor *= double(j - o);
+                val += (factor * upow) * c.row(j).transpose();
+                upow *= u;
+            }
+            return scale * val;
+        }
+
+        void initDefaultDurations(double stretch = 1.0)
+        {
+            const size_t n = knots_.size();
+            durations_.clear();
+            if (n < 2) return;
+            durations_.reserve(n - 1);
+            for (size_t i = 0; i + 1 < n; ++i)
+            {
+                const double dist = (knots_[i + 1] - knots_[i]).norm();
+                const bool cruise = multi_waypoint_ && i > 0 && i + 2 < n &&
+                    ((fix_accel_[i] && fixed_accel_[i].squaredNorm() > 0.0) ||
+                     (fix_accel_[i + 1] && fixed_accel_[i + 1].squaredNorm() > 0.0));
+                durations_.push_back(stretch * std::max(0.1, dist / (cruise ? 50.0 : 25.0)));
+            }
+        }
+
+        // Convert d(scale) into per-segment coefficients & integrals, preserving cruise velocity
+        // & C^3 derivatives at attitude-constrained (window) knots while damping free 3D turn knots.
+        void buildCoeffs(double scale, std::vector<Coeffs>& out_coeffs,
+                         double& out_snap, double& out_jerk,
+                         double& out_prefix_snap, double& out_prefix_dur,
+                         std::vector<Eigen::Vector3d>& out_knot_vels) const
+        {
+            const size_t n = knots_.size();
+            const size_t m = n - 1;
+            Eigen::VectorXd d = d0_;
+            for (size_t i = 0; i < n; ++i)
+            {
+                const double ks = (fix_accel_[i] && fixed_accel_[i].squaredNorm() > 0.0) ? 1.0 : scale;
+                d.segment(4 * Dim * i, 4 * Dim) += ks * delta_d_.segment(4 * Dim * i, 4 * Dim);
+            }
+            const Eigen::Matrix<double, 8, 8> Q_snap = normalizedSnapGram();
+            const Eigen::Matrix<double, 8, 8> Q_jerk = normalizedJerkGram();
+
+            out_coeffs.resize(m);
+            out_snap = 0.0;
+            out_jerk = 0.0;
+            out_prefix_snap = 0.0;
+            out_prefix_dur = 0.0;
+            out_knot_vels.assign(n, Eigen::Vector3d::Zero());
+
+            for (size_t i = 0; i < n; ++i)
+            {
+                for (int dim = 0; dim < std::min(3, Dim); ++dim)
+                    out_knot_vels[i][dim] = d[4 * Dim * i + Dim * 1 + dim];
+            }
+
+            for (size_t k = 0; k < m; ++k)
+            {
+                const double T = durations_[k];
+                const Eigen::Matrix<double, 8, 8> A_inv = endpointMap(T).inverse();
+                Eigen::Matrix<double, 8, Dim> dk;
+                for (int r = 0; r < 4; ++r)
+                {
+                    for (int dim = 0; dim < Dim; ++dim)
+                    {
+                        dk(r, dim) = d[4 * Dim * k + Dim * r + dim];
+                        dk(4 + r, dim) = d[4 * Dim * (k + 1) + Dim * r + dim];
+                    }
+                }
+                out_coeffs[k] = A_inv * dk;
+                const double ws = 1.0 / std::pow(T, 7);
+                const double wj = 1.0 / std::pow(T, 5);
+                double seg_snap = 0.0;
+                for (int dim = 0; dim < Dim; ++dim)
+                {
+                    const Eigen::Matrix<double, 8, 1> cd = out_coeffs[k].col(dim);
+                    seg_snap += ws * (cd.transpose() * Q_snap * cd).value();
+                    out_jerk += wj * (cd.transpose() * Q_jerk * cd).value();
+                }
+                out_snap += seg_snap;
+                if (k < via_)
+                {
+                    out_prefix_snap += seg_snap;
+                    out_prefix_dur += T;
+                }
+            }
+        }
+
+    public:
+        MinSnapPath(const std::vector<Point>& knots,
+                    const std::vector<double>& durations = {})
+            : knots_(knots),
+              fix_accel_(knots.size(), false),
+              fixed_accel_(knots.size(), Point::Zero()),
+              yaws_(knots.size(), 0.0),
+              via_(knots.size() >= 2 ? knots.size() - 1 : 0)
+        {
+            if (knots_.size() < 2)
+                throw std::invalid_argument("MinSnapPath requires at least 2 knots");
+            if (!durations.empty())
+            {
+                if (durations.size() != knots_.size() - 1)
+                    throw std::invalid_argument("Duration count must match segment count");
+                for (double t : durations)
+                    if (!(t > 0.0) || !std::isfinite(t))
+                        throw std::invalid_argument("Segment durations must be positive and finite");
+                durations_ = durations;
+            }
+            else
+            {
+                durations_.reserve(knots_.size() - 1);
+                for (size_t k = 0; k + 1 < knots_.size(); ++k)
+                    durations_.push_back(std::max(0.2, (knots_[k + 1] - knots_[k]).norm() / 5.0));
+            }
+        }
+
+        // Constrained multi-waypoint constructor matching QuinticPath.
+        MinSnapPath(const std::vector<Point>& knots, const std::vector<Point>& accelerations,
+                    size_t via, double spacing, bool constrain_normal_velocity = true,
+                    std::vector<double> yaws = {}, bool parallel_cruise = true)
+            : knots_(knots),
+              fix_accel_(knots.size(), false),
+              fixed_accel_(accelerations),
+              yaws_(std::move(yaws)),
+              via_(via),
+              spacing_(spacing),
+              multi_waypoint_(parallel_cruise),
+              constrain_normal_velocity_(constrain_normal_velocity)
+        {
+            if (knots.size() < 2 || knots.size() != accelerations.size() ||
+                via >= knots.size() || !(spacing > 0.0))
+                throw std::invalid_argument("Invalid constrained MinSnap waypoint sequence");
+            yaws_.resize(knots_.size(), 0.0);
+            for (size_t i = 0; i < knots_.size(); ++i)
+            {
+                if (i == 0 || i + 1 == knots_.size() || accelerations[i].squaredNorm() > 0.0)
+                    fix_accel_[i] = true;
+            }
+            initDefaultDurations(1.0);
+        }
+
+        // Prefix + goal constructor matching QuinticPath (compresses collinear samples).
+        MinSnapPath(const MatDf& prefix, const std::vector<double>& goal, double spacing = 0.5)
+            : spacing_(spacing)
+        {
+            if (!(spacing > 0.0) || prefix.rows() != Dim || prefix.cols() < 1 || goal.size() != Dim)
+                throw std::invalid_argument("Waypoint dimensions must match the trajectory");
+            knots_.push_back(prefix.col(0));
+            for (Eigen::Index i = 1; i + 1 < prefix.cols(); ++i)
+            {
+                const Point a = prefix.col(i) - knots_.back();
+                const Point b = prefix.col(i + 1) - prefix.col(i);
+                if (a.dot(b) < 0 || (a.norm() > 0 && (b - a * (a.dot(b) / a.squaredNorm())).norm() > 1e-8))
+                    knots_.push_back(prefix.col(i));
+            }
+            if (knots_.back() != prefix.col(prefix.cols() - 1))
+                knots_.push_back(prefix.col(prefix.cols() - 1));
+            via_ = knots_.size() - 1;
+            const Point end = Eigen::Map<const Point>(goal.data());
+            if (end != knots_.back())
+                knots_.push_back(end);
+            fix_accel_.assign(knots_.size(), false);
+            fixed_accel_.assign(knots_.size(), Point::Zero());
+            yaws_.assign(knots_.size(), 0.0);
+            if (knots_.size() > 1)
+            {
+                initDefaultDurations(1.0);
+                solve();
+            }
+        }
+
+        void setEndpointVelocities(const Point& start_velocity, const Point& goal_velocity)
+        {
+            start_velocity_ = start_velocity;
+            goal_velocity_ = goal_velocity;
+            solved_ = false;
+        }
+
+        void setWaypointAcceleration(size_t knot_index, const Point& accel, double yaw = 0.0)
+        {
+            if (knot_index >= knots_.size())
+                throw std::out_of_range("Waypoint index out of range");
+            fix_accel_[knot_index] = true;
+            fixed_accel_[knot_index] = accel;
+            if (knot_index < yaws_.size())
+                yaws_[knot_index] = yaw;
+            solved_ = false;
+        }
+
+        void setDurations(const std::vector<double>& durations)
+        {
+            if (durations.size() != knots_.size() - 1)
+                throw std::invalid_argument("Duration count mismatch");
+            durations_ = durations;
+            solved_ = false;
+        }
+
+        bool solve()
+        {
+            const size_t n = knots_.size();
+            if (n < 2) return false;
+            const size_t m = n - 1;
+            const size_t total_dofs = 4 * Dim * n; // Layout per knot i: [p(Dim), v(Dim), a(Dim), j(Dim)]
+
+            struct BasisEntry { int row; int col; double value; };
+            d0_ = Eigen::VectorXd::Zero(total_dofs);
+            std::vector<BasisEntry> basis; // Sparse columns of M
+
+            size_t col = 0;
+            auto addUnitCol = [&](size_t row) {
+                basis.push_back({static_cast<int>(row), static_cast<int>(col++), 1.0});
+            };
+
+            for (size_t i = 0; i < n; ++i)
+            {
+                const size_t base = 4 * Dim * i;
+                // Position p_i is always fixed.
+                for (int dim = 0; dim < Dim; ++dim)
+                    d0_[base + dim] = knots_[i][dim];
+
+                if (i == 0 || i == n - 1)
+                {
+                    const Point& v_end = (i == 0) ? start_velocity_ : goal_velocity_;
+                    for (int dim = 0; dim < Dim; ++dim)
+                    {
+                        d0_[base + Dim * 1 + dim] = v_end[dim];
+                        if (fix_accel_[i])
+                            d0_[base + Dim * 2 + dim] = fixed_accel_[i][dim];
+                    }
+                    continue;
+                }
+
+                // Interior velocity v_i:
+                const bool lock_normal = (Dim == 3) && constrain_normal_velocity_ &&
+                                         fix_accel_[i] && fixed_accel_[i].squaredNorm() > 0.0;
+                if (lock_normal)
+                {
+                    const double yaw = i < yaws_.size() ? yaws_[i] : 0.0;
+                    basis.push_back({static_cast<int>(base + Dim * 1 + 0), static_cast<int>(col), std::cos(yaw)});
+                    basis.push_back({static_cast<int>(base + Dim * 1 + 1), static_cast<int>(col), std::sin(yaw)});
+                    ++col;
+                }
+                else
+                {
+                    for (int dim = 0; dim < Dim; ++dim)
+                        addUnitCol(base + Dim * 1 + dim);
+                }
+
+                // Interior acceleration a_i:
+                if (fix_accel_[i])
+                {
+                    for (int dim = 0; dim < Dim; ++dim)
+                        d0_[base + Dim * 2 + dim] = fixed_accel_[i][dim];
+                }
+                else
+                {
+                    for (int dim = 0; dim < Dim; ++dim)
+                        addUnitCol(base + Dim * 2 + dim);
+                }
+
+                // Interior jerk j_i is always free and shared -> C^3 continuous!
+                for (int dim = 0; dim < Dim; ++dim)
+                    addUnitCol(base + Dim * 3 + dim);
+            }
+
+            // Assemble 1D Hessian H_1d (size 4n x 4n), then lift to 3D block Hessian H_full.
+            const Eigen::Matrix<double, 8, 8> Q_snap = normalizedSnapGram();
+            Eigen::MatrixXd H_full = Eigen::MatrixXd::Zero(total_dofs, total_dofs);
+            for (size_t k = 0; k < m; ++k)
+            {
+                const double T = durations_[k];
+                const Eigen::Matrix<double, 8, 8> A_inv = endpointMap(T).inverse();
+                const double weight = 1.0 / std::pow(T, 7);
+                const Eigen::Matrix<double, 8, 8> Hk = weight * (A_inv.transpose() * Q_snap * A_inv);
+                for (int r1 = 0; r1 < 8; ++r1)
+                {
+                    const size_t knot1 = k + (r1 >= 4 ? 1 : 0);
+                    const int ord1 = r1 % 4;
+                    for (int r2 = 0; r2 < 8; ++r2)
+                    {
+                        const size_t knot2 = k + (r2 >= 4 ? 1 : 0);
+                        const int ord2 = r2 % 4;
+                        const double val = Hk(r1, r2);
+                        for (int dim = 0; dim < Dim; ++dim)
+                        {
+                            H_full(4 * Dim * knot1 + Dim * ord1 + dim,
+                                   4 * Dim * knot2 + Dim * ord2 + dim) += val;
+                        }
+                    }
+                }
+            }
+            H_full = 0.5 * (H_full + H_full.transpose());
+
+            delta_d_ = Eigen::VectorXd::Zero(total_dofs);
+            if (col > 0)
+            {
+                Eigen::MatrixXd M = Eigen::MatrixXd::Zero(total_dofs, col);
+                for (const auto& t : basis)
+                    M(t.row, t.col) += t.value;
+
+                Eigen::MatrixXd R_pp = M.transpose() * H_full * M;
+                R_pp = 0.5 * (R_pp + R_pp.transpose());
+                const Eigen::VectorXd rhs = -M.transpose() * (H_full * d0_);
+                Eigen::LDLT<Eigen::MatrixXd> ldlt(R_pp);
+                if (ldlt.info() != Eigen::Success)
+                    return false;
+                const Eigen::VectorXd z_p = ldlt.solve(rhs);
+                if (!z_p.allFinite())
+                    return false;
+                delta_d_ = M * z_p;
+            }
+
+            std::vector<Eigen::Vector3d> dummy_vels;
+            buildCoeffs(1.0, coeffs_, snap_integral_, jerk_integral_,
+                        prefix_snap_, prefix_duration_, dummy_vels);
+            solved_ = true;
+            return true;
+        }
+
+        double snapIntegral() const { return snap_integral_; }
+        double jerkIntegral() const { return jerk_integral_; }
+        const std::vector<double>& durations() const { return durations_; }
+        const std::vector<Coeffs>& coeffs() const { return coeffs_; }
+
+        Point evaluate(size_t seg, double u, int order = 0) const
+        {
+            return evalDeriv(coeffs_.at(seg), u, durations_.at(seg), order);
+        }
+
+        double maxC3Gap() const
+        {
+            double gap = 0.0;
+            for (size_t k = 0; k + 1 < coeffs_.size(); ++k)
+            {
+                for (int order = 0; order <= 3; ++order)
+                {
+                    const Point left = evalDeriv(coeffs_[k], 1.0, durations_[k], order);
+                    const Point right = evalDeriv(coeffs_[k + 1], 0.0, durations_[k + 1], order);
+                    gap = std::max(gap, (left - right).norm());
+                }
+            }
+            return gap;
+        }
+
+        // Sample with obstacle backoff (preserving exact C^3 continuity & fixed accelerations)
+        // and optional continuous-time Bezier derivative scaling.
+        template<typename Feasible>
+        bool sample(Feasible feasible, MatDf& full, Eigen::Index& via,
+                    const MotionLimits* limits = nullptr, FlightTiming* timing = nullptr,
+                    bool preserve_velocity = false)
+        {
+            if (durations_.empty()) return false;
+            if (!solved_ && !solve()) return false;
+
+            for (double scale : {1.0, 0.5, 0.25, 0.125, 0.0})
+            {
+                if (preserve_velocity && scale != 1.0)
+                    break;
+
+                std::vector<Coeffs> trial_coeffs;
+                double snap_int = 0.0, jerk_int = 0.0, pre_snap = 0.0, pre_dur = 0.0;
+                std::vector<Eigen::Vector3d> knot_vels;
+                buildCoeffs(scale, trial_coeffs, snap_int, jerk_int, pre_snap, pre_dur, knot_vels);
+
+                std::vector<int> step_counts(durations_.size());
+                Eigen::Index total_cols = 1;
+                for (size_t k = 0; k < durations_.size(); ++k)
+                {
+                    const double vmax = segmentSpeedBound(trial_coeffs[k], durations_[k]);
+                    const double chord = (knots_[k + 1] - knots_[k]).norm();
+                    step_counts[k] = std::max(32, static_cast<int>(
+                        std::ceil(std::max(durations_[k] * vmax, chord) / spacing_)));
+                    total_cols += step_counts[k];
+                }
+
+                full.resize(Dim, total_cols);
+                via = 0;
+                Eigen::Index col_idx = 0;
+                full.col(col_idx++) = knots_.front();
+                for (size_t k = 0; k < durations_.size(); ++k)
+                {
+                    const int steps = step_counts[k];
+                    for (int j = 1; j < steps; ++j)
+                    {
+                        const double u = static_cast<double>(j) / steps;
+                        full.col(col_idx++) = evalDeriv(trial_coeffs[k], u, durations_[k], 0);
+                    }
+                    full.col(col_idx++) = knots_[k + 1];
+                    if (k + 1 == via_)
+                        via = col_idx - 1;
+                }
+
+                if (!feasible(full))
+                    continue;
+
+                coeffs_ = std::move(trial_coeffs);
+                snap_integral_ = snap_int;
+                jerk_integral_ = jerk_int;
+                prefix_snap_ = pre_snap;
+                prefix_duration_ = pre_dur;
+
+                if constexpr (Dim == 3)
+                {
+                    if (limits && timing)
+                    {
+                        if (!(limits->speed > 0 && limits->acceleration > 0 && limits->jerk > 0))
+                            throw std::invalid_argument("Motion limits must be positive");
+                        MotionLimits bounds{};
+                        timing->samples.resize(10, total_cols);
+                        Eigen::Index s_col = 0;
+                        double elapsed = 0.0;
+                        for (size_t k = 0; k < durations_.size(); ++k)
+                        {
+                            const double T = durations_[k];
+                            const int steps = step_counts[k];
+                            const double dt = T / steps;
+                            const double smax = segmentSnapBound(coeffs_[k], T);
+                            double seg_v = 0.0, seg_a = 0.0, seg_j = 0.0;
+                            for (int j = (k == 0 ? 0 : 1); j <= steps; ++j)
+                            {
+                                const double u = static_cast<double>(j) / steps;
+                                const Point v = evalDeriv(coeffs_[k], u, T, 1);
+                                const Point a = evalDeriv(coeffs_[k], u, T, 2);
+                                const Point jk = evalDeriv(coeffs_[k], u, T, 3);
+                                if (j == 1 && k > 0)
+                                {
+                                    seg_v = std::max(seg_v, evalDeriv(coeffs_[k], 0.0, T, 1).norm());
+                                    seg_a = std::max(seg_a, evalDeriv(coeffs_[k], 0.0, T, 2).norm());
+                                    seg_j = std::max(seg_j, evalDeriv(coeffs_[k], 0.0, T, 3).norm());
+                                }
+                                seg_v = std::max(seg_v, v.norm());
+                                seg_a = std::max(seg_a, a.norm());
+                                seg_j = std::max(seg_j, jk.norm());
+                                timing->samples.col(s_col++) << elapsed + u * T, v, a, jk;
+                            }
+                            const double j_bound = seg_j + 0.5 * smax * dt;
+                            const double a_bound = seg_a + 0.5 * j_bound * dt;
+                            const double v_bound = seg_v + 0.5 * a_bound * dt;
+                            bounds.jerk = std::max(bounds.jerk, j_bound);
+                            bounds.acceleration = std::max(bounds.acceleration, a_bound);
+                            bounds.speed = std::max(bounds.speed, v_bound);
+                            elapsed += T;
+                        }
+
+                        const double factor = std::max({1.0,
+                            bounds.speed / limits->speed,
+                            std::sqrt(bounds.acceleration / limits->acceleration),
+                            std::cbrt(bounds.jerk / limits->jerk)});
+                        const double f2 = factor * factor;
+                        const double f3 = f2 * factor;
+                        const double f5 = f3 * f2;
+                        const double f7 = f5 * f2;
+
+                        timing->is_min_snap = true;
+                        timing->stretch = factor;
+                        timing->samples.row(0) *= factor;
+                        timing->samples.middleRows<3>(1) /= factor;
+                        timing->samples.middleRows<3>(4) /= f2;
+                        timing->samples.bottomRows<3>() /= f3;
+                        timing->bounds = {bounds.speed / factor, bounds.acceleration / f2, bounds.jerk / f3};
+                        timing->snap_integral = snap_integral_ / f7;
+                        timing->jerk_integral = jerk_integral_ / f5;
+                        timing->prefix_integral = prefix_snap_ / f7;
+                        timing->prefix_duration = prefix_duration_ * factor;
+                        timing->max_c3_gap = maxC3Gap();
+                        timing->segment_times.resize(durations_.size());
+                        for (size_t k = 0; k < durations_.size(); ++k)
+                            timing->segment_times[k] = factor * durations_[k];
+                        timing->knot_velocities = std::move(knot_vels);
+                        for (auto& v : timing->knot_velocities)
+                            v /= factor;
+                    }
+                }
+                return true;
+            }
+            return false;
+        }
+
+        // Constrained solver that iterates durations until timing.stretch == 1 so prescribed
+        // physical accelerations (roll/pitch/yaw attitudes) are never rotated by time scaling.
+        template<typename Feasible>
+        bool sampleConstrained(const Point& acceleration, Feasible feasible, MatDf& full,
+                               Eigen::Index& via, const MotionLimits& limits, FlightTiming& timing,
+                               double yaw = 0.0)
+        {
+            if (acceleration.norm() > limits.acceleration)
+                return false;
+            setWaypointAcceleration(via_, acceleration, yaw);
+            bool any_accel = false;
+            for (size_t i = 0; i < knots_.size(); ++i)
+            {
+                if (fix_accel_[i] && fixed_accel_[i].norm() > limits.acceleration)
+                    return false;
+                if (fix_accel_[i] && fixed_accel_[i].squaredNorm() > 0.0)
+                    any_accel = true;
+            }
+            if (!any_accel)
+            {
+                initDefaultDurations(1.0);
+                solved_ = false;
+                return sample(feasible, full, via, &limits, &timing);
+            }
+
+            double stretch = 1.0;
+            for (int attempt = 0; attempt < 14 && stretch <= 30.0; ++attempt)
+            {
+                initDefaultDurations(stretch);
+                solved_ = false;
+                if (!sample(feasible, full, via, &limits, &timing))
+                    return false;
+                if (timing.stretch == 1.0)
+                {
+                    timing.stretch = stretch;
+                    return true;
+                }
+                stretch *= timing.stretch * 1.02;
+            }
+            return false;
+        }
+
+        // Standalone convenience overload preserving backward compatibility.
+        bool sample(double spacing, const MotionLimits& limits, MatDf& positions, FlightTiming& timing)
+        {
+            spacing_ = spacing;
+            Eigen::Index via = static_cast<Eigen::Index>(via_);
+            double stretch = 1.0;
+            const std::vector<double> base_durations = durations_;
+            for (int attempt = 0; attempt < 14; ++attempt)
+            {
+                for (size_t k = 0; k < durations_.size(); ++k)
+                    durations_[k] = base_durations[k] * stretch;
+                solved_ = false;
+                if (!sample([](MatDf&) { return true; }, positions, via, &limits, &timing))
+                    return false;
+                if (timing.stretch == 1.0)
+                {
+                    timing.stretch = stretch;
+                    return true;
+                }
+                stretch *= timing.stretch * 1.02;
+            }
+            return false;
+        }
+
+        // Log-duration direct search minimizing snap_integral + gamma * T.
+        template<typename Feasible, typename CheckFlight>
+        void refineTimes(double gamma, const MotionLimits& limits, Feasible feasible,
+                         CheckFlight check, MatDf& points, Eigen::Index& via, FlightTiming& best)
+        {
+            const bool repaired = best.repaired;
+            const double seed = best.objective(gamma);
+            auto times = best.segment_times;
+            const double initial_stretch = best.stretch;
+            for (double step : {0.20, 0.10, 0.05, 0.025, 0.0125})
+            {
+                for (size_t axis = 0; axis <= times.size(); ++axis)
+                {
+                    const auto origin = times;
+                    for (double direction : {-1.0, 1.0})
+                    {
+                        auto trial = origin;
+                        for (size_t i = 0; i < trial.size(); ++i)
+                            if (axis == i || axis == trial.size())
+                                trial[i] *= std::exp(direction * step);
+                        setDurations(trial);
+                        MatDf candidate;
+                        Eigen::Index crossing = 0;
+                        FlightTiming timing;
+                        if (!sample(feasible, candidate, crossing, &limits, &timing) ||
+                            timing.stretch != 1.0 || timing.objective(gamma) >= best.objective(gamma) ||
+                            !check(candidate, timing))
+                            continue;
+                        times = std::move(trial);
+                        points = std::move(candidate);
+                        via = crossing;
+                        best = std::move(timing);
+                    }
+                }
+            }
+            setDurations(times);
+            solve();
+            best.repaired = repaired;
+            best.seed_objective = seed;
+            best.stretch = initial_stretch;
+        }
+    };
+}

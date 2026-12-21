@@ -5,11 +5,13 @@
 #ifndef INSATTYPES_HPP
 #define INSATTYPES_HPP
 
-// Drake
+#ifndef INSAT_2D_ONLY
 #include <drake/planning/trajectory_optimization/kinematic_trajectory_optimization.h>
 #include <drake/solvers/solve.h>
+#endif
 
 #include <common/EigenTypes.h>
+#include <vector>
 
 namespace ps
 {
@@ -28,10 +30,14 @@ namespace ps
     struct DummyTraj
     {
         MatDf disc_traj_;
+        std::vector<double> prefix_times;
+        std::vector<Eigen::Vector3d> prefix_velocities;
 
-        inline bool isValid() {return disc_traj_.size()>=2;}
+        long size() const { return disc_traj_.size(); }
+        bool isValid() const { return disc_traj_.cols() >= 2; }
     };
 
+#ifndef INSAT_2D_ONLY
     struct BSplineTraj
     {
         typedef drake::solvers::MathematicalProgramResult OptResultType;
@@ -43,9 +49,12 @@ namespace ps
         OptResultType result_;
         TrajInstanceType traj_;
         MatDf disc_traj_;
+        std::vector<double> prefix_times;
+        std::vector<Eigen::Vector3d> prefix_velocities;
 
         std::string story_;
     };
+#endif
 
 }
 

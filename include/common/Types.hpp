@@ -30,8 +30,11 @@ namespace ps
     typedef InsatEdge* InsatEdgePtrType;
     typedef std::mutex LockType;
     typedef std::unordered_map<std::string, double> ParamsType;
-//    typedef MatDf TrajType;
+#ifdef INSAT_2D_ONLY
+    using TrajType = DummyTraj;
+#else
     typedef BSplineTraj TrajType;
+#endif
 
     struct ActionSuccessor
     {

@@ -2,6 +2,8 @@
 #define INSAT_PLANNER_HPP
 
 #include <future>
+#include <optional>
+#include <planners/insat/opt/QuinticPath.hpp>
 #include <utility>
 #include "planners/Planner.hpp"
 #include <common/insat/InsatState.hpp>
@@ -26,7 +28,14 @@ namespace ps
 
         bool Plan();
 
+        // Enable exact-goal lookahead for the sampled navigation examples.
+        void SetLookaheadGoal(const StateVarsType& goal) { lookahead_goal_ = goal; }
+
         TrajType getSolutionTraj();
+        void SetFlightLimits(MotionLimits limits) { flight_limits_ = limits; }
+        using FlightChecker = std::function<bool(const MatDf&, const FlightTiming&)>;
+        void SetFlightChecker(FlightChecker checker) { flight_checker_ = std::move(checker); }
+        const FlightTiming& GetFlightTiming() const { return flight_timing_; }
 
     protected:
         void initialize();
@@ -39,6 +48,9 @@ namespace ps
                          std::vector<InsatStatePtrType>& ancestors,
                          InsatActionPtrType& action_ptr,
                          ActionSuccessor& action_successor);
+
+        TrajType generateLookaheadPrefix(InsatStatePtrType state, InsatStatePtrType successor,
+                                         const InsatActionPtrType& action, double& prefix_cost);
 
         void constructInsatActions();
 
@@ -59,6 +71,15 @@ namespace ps
         InsatStateQueueMinType insat_state_open_list_;
         InsatStatePtrMapType insat_state_map_;
         TrajType soln_traj_;
+        std::optional<MotionLimits> flight_limits_;
+        FlightTiming flight_timing_;
+        FlightChecker flight_checker_;
+        StateVarsType lookahead_goal_;
+        StateVarsType lookahead_waypoint_;
+        InsatStatePtrType lookahead_parent_;
+        InsatActionPtrType lookahead_action_;
+        double lookahead_cost_;
+        double lookahead_prefix_cost_;
 
     };
 

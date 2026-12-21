@@ -1,6 +1,8 @@
 #include <iostream>
 #include <cmath>
+#ifndef INSAT_2D_ONLY
 #include <sbpl/utils/utils.h>
+#endif
 #include "InsatNav2dActions.hpp"
 
 namespace ps
@@ -22,9 +24,12 @@ namespace ps
 
     ActionSuccessor InsatNav2dAction::GetSuccessor(const StateVarsType& state_vars, int thread_id)
     {
+        // Store the candidate successor position while sampling this directional move.
         std::vector<double> next_state_vars(2, 0);
+        // Check every sampled position along the configured action length.
         for (int i = 0; i < Action::params_["length"]; ++i)
         {
+            // Apply this action's direction to the current state's x and y coordinates.
             next_state_vars[0] = state_vars[0] + i*move_dir_[0];
             next_state_vars[1] = state_vars[1] + i*move_dir_[1];
 
@@ -32,11 +37,13 @@ namespace ps
             int y_limit =  map_[0].size();
             bool in_range = inRange(next_state_vars[0], next_state_vars[1]);
 
+            // Reject the action if any sampled position leaves the map.
             if (!in_range)
                 return ActionSuccessor(false, {make_pair(StateVarsType(), -DINF)});
 
             bool is_collision =  false;
 
+            // Check the robot's footprint at this position against map boundaries and obstacles.
             auto footprint = getFootPrintRectangular(next_state_vars[0], next_state_vars[1], params_["footprint_size"]);
 
             for (auto& cell : footprint)
@@ -47,7 +54,9 @@ namespace ps
 
         }
 
+        // Use the Euclidean distance from the current state to the final sampled position as the action cost.
         double cost = pow(pow((next_state_vars[0] - state_vars[0]), 2) + pow((next_state_vars[1] - state_vars[1]), 2), 0.5);;
+        // Return the valid successor state and its transition cost.
         return ActionSuccessor(true, {make_pair(next_state_vars, cost)});
 
     }
@@ -107,8 +116,16 @@ namespace ps
 
     std::vector<std::pair<int, int>> InsatNav2dAction::getFootPrintRectangular(int x, int y, int footprint_size)
     {
+        if (footprint_size == 0)
+            return {{x, y}};
         std::vector<std::pair<int,int>> footprint;
 
+#ifdef INSAT_2D_ONLY
+        // The navigation example uses an axis-aligned square on a unit grid.
+        for (int dx = -footprint_size; dx <= footprint_size; ++dx)
+            for (int dy = -footprint_size; dy <= footprint_size; ++dy)
+                footprint.emplace_back(x + dx, y + dy);
+#else
         if (params_["cache_footprint"])
         {
 
@@ -170,6 +187,7 @@ namespace ps
             }
         }
 
+#endif
         return footprint;
     }
 
@@ -203,6 +221,18 @@ namespace ps
     Eigen::Map<const VecDf> p1(&s1[0], s1.size());
     Eigen::Map<const VecDf> p2(&s2[0], s2.size());
 
+    // Reject blocked repair attempts before allocating a dense trajectory matrix.
+    if (params_.at("footprint_size") == 0)
+    {
+        const auto delta = p2 - p1;
+        const int steps = std::max(1, static_cast<int>(std::ceil(2 * delta.norm())));
+        for (int i = 0; i <= steps; ++i)
+        {
+            const auto point = p1 + delta * (static_cast<double>(i) / steps);
+            if (point[0] < 0 || point[1] < 0 || !isValidCell(point[0], point[1]))
+                return TrajType();
+        }
+    }
     return (*opt_)[thread_id].optimize(this, p1, p2, thread_id);
   }
 
