@@ -33,6 +33,9 @@ namespace ps
         double prefix_integral = 0;
         double prefix_duration = 0;
 
+        // Full S -> C -> G trajectory objective J:
+        //   Quintic : int ||jerk(t)||^2 dt + gamma * T
+        //   MinSnap : int ||snap(t)||^2 dt + gamma * T
         double objective(double gamma) const
         {
             const double smoothness = is_min_snap ? snap_integral : jerk_integral;

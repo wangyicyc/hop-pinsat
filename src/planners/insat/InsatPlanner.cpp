@@ -216,62 +216,119 @@ namespace ps
     }
 
     TrajType InsatPlanner::generateLookaheadPrefix(InsatStatePtrType state, InsatStatePtrType successor,
-                                                    const InsatActionPtrType& action, double& prefix_cost)
+                                                   const InsatActionPtrType &action, double &prefix_cost)
     {
-        const auto& next = successor->GetStateVars();
+        /*
+         * Core INSAT lookahead step: given a candidate successor C proposed from `state`,
+         * jointly optimize a trajectory S -> ... -> C -> G (using Quintic or MinSnap C^3).
+         *
+         * Flow:
+         *   1. Build a collision-free geometric seed prefix S -> C (repairing from parent's
+         *      trajectory and relaxing toward the chord if the straight segment is blocked).
+         *   2. For 5D/6D attitude search, preserve prescribed accelerations/yaws along the
+         *      ancestor chain (optionally shortcutting free zero-attitude waypoints), solve
+         *      S -> ... -> C -> G via sampleConstrained(), and run flight_checker_ (windows).
+         *      If the tail fails, fall back to a feasible prefix S -> ... -> C without updating G.
+         *   3. For a complete feasible trajectory, optionally refine segment durations and score
+         *      full_cost (J = smoothness + gamma * T when gamma > 0, else path length). If it
+         *      beats lookahead_cost_, store it and push/decrease the goal in OPEN with f = g = full_cost.
+         *
+         * Output:
+         *   - prefix_cost (out-param): cost of the S -> C prefix, used by updateState() as g(C).
+         *   - return value           : sampled S -> C prefix trajectory (empty if infeasible).
+         */
+        // =========================================================================
+        // Step 1: Build a collision-free geometric seed prefix S -> C.
+        // =========================================================================
+        // First try the direct straight segment from global start S to candidate C.
+        const auto &next = successor->GetStateVars();
         TrajType prefix = action->optimize(start_state_ptr_->GetStateVars(), next);
-        auto* parent_edge = state->GetIncomingInsatEdgePtr();
+        auto *parent_edge = state->GetIncomingInsatEdgePtr();
 
-        // If S -> C is blocked, try repairing it at sampled waypoints of the parent's trajectory.
+        // If the direct line S -> C hits an obstacle,
+        // repair it by splicing from a sampled waypoint along the parent's already-feasible trajectory
+        // (S -> ... -> B -> C).
+        // cols() is the number of discrete trajectory samples (columns).
+        // zero means the direct S -> C path is infeasible.
         if (prefix.disc_traj_.cols() == 0 && parent_edge)
         {
             const auto parent = parent_edge->GetTraj();
             const Eigen::Index cols = parent.disc_traj_.cols();
+            // Subsample long 3D trajectories so repair stays fast (at most ~32 probes).
             const Eigen::Index stride = (next.size() >= 3 && cols > 64) ? std::max<Eigen::Index>(1, cols / 32) : 1;
             for (Eigen::Index i = 1; i < cols; i = (i + stride >= cols && i + 1 < cols) ? (cols - 1) : (i + stride))
             {
                 const auto point = parent.disc_traj_.col(i);
                 const StateVarsType waypoint(point.data(), point.data() + point.size());
+                // If C already lies on the parent trajectory, just truncate the prefix there.
                 if (waypoint == next)
                 {
                     prefix.disc_traj_ = parent.disc_traj_.leftCols(i + 1);
                     break;
                 }
+
                 auto repair = action->optimize(waypoint, next);
                 const auto points = repair.disc_traj_.cols();
                 if (points > 0)
                 {
+                    // Concatenate the feasible parent prefix with the repair.
+                    // For example, parent=[S,p1,B,p3,p4] and repair=[B,r1,r2,C]
+                    // produce prefix=[S,p1,B,r1,r2,C], excluding duplicate waypoint=B.
+
+                    // Allocate i+1 parent columns through waypoint B plus points-1 repair columns after B.
                     prefix.disc_traj_.resize(parent.disc_traj_.rows(), i + points);
+                    // Put parent columns [0..i] first, then repair columns [1..end] to avoid copying B twice.
                     prefix.disc_traj_ << parent.disc_traj_.leftCols(i + 1),
                         repair.disc_traj_.rightCols(points - 1);
-                    // Relax the repaired prefix toward its chord, keeping S and C fixed.
-                    // Stop at the last feasible improvement, before the chord hits a wall.
+                    // Relax the spliced prefix toward the straight chord S -> C (keeping S and C fixed).
+                    // Stop at the last feasible alpha before hitting an obstacle.
+                    // Keep an immutable copy of the spliced path as the seed for relaxation.
                     const MatDf seed = prefix.disc_traj_;
+                    // Allocate a matrix representing the straight chord sampled over the same number of columns.
                     MatDf chord(seed.rows(), seed.cols());
+                    // At column j, t=0 is S and t=1 is C; interpolate linearly between these two endpoints.
                     for (Eigen::Index j = 0; j < seed.cols(); ++j)
                     {
                         const double t = static_cast<double>(j) / (seed.cols() - 1);
                         chord.col(j) = (1 - t) * seed.col(0) + t * seed.col(seed.cols() - 1);
                     }
+                    // Try progressively larger relaxation amounts: 10%, 20%, ..., 100%.
                     for (int step = 1; step <= 10; ++step)
                     {
                         const double alpha = step / 10.0;
+                        // Candidate(j)=(1-alpha)*seed(j)+alpha*chord(j) moves each waypoint toward the chord.
                         MatDf candidate = (1 - alpha) * seed + alpha * chord;
+                        // Restore the exact S and C endpoints because linear relaxation would otherwise slightly perturb them.
                         candidate.col(0) = seed.col(0);
                         candidate.rightCols(1) = seed.rightCols(1);
+                        // Keep moving toward the chord only while the whole candidate trajectory remains collision-free.
                         if (!action->isFeasible(candidate, 0))
                             break;
                         prefix.disc_traj_ = std::move(candidate);
                     }
+                    // Stop searching parent waypoints once one successful repair and relaxation has been built.
                     break;
                 }
             }
         }
 
+        // Neither direct S -> C nor parent repair succeeded; reject this successor.
         if (prefix.disc_traj_.cols() == 0)
             return prefix;
 
-        // The fixed waypoint C splits the sampled trajectory into S -> C and C -> G.
+        // =========================================================================
+        // Step 2: Optimize S -> ... -> C -> G (polynomial or piecewise-linear).
+        // =========================================================================
+        // Branch map (only 3 clean paths after unifying single- & multi-waypoint attitude search):
+        //   - Branch 2A (next.size() >= 5): 5D/6D quadrotor attitude search (roll, pitch[, yaw])
+        //       Single-window, multi-window, oblique, course, attitude, and cluttered all share
+        //       ONE unified flow: 2A-i ancestors -> 2A-ii optional shortcut -> 2A-iii knots/accels ->
+        //       2A-iv construct solver -> 2A-v warm repair / cold solve -> 2A-vi prefix fallback.
+        //   - Branch 2B (next.size() < 5) : 2D/3D position-only polynomial search
+        //   - Branch 2C (!use_poly)       : piecewise-linear fallback C -> G (used by 2D nav)
+        //
+        // `gamma` > 0 switches cost from geometric path length to J = smoothness + gamma * T.
+        // `via` marks the column index of C inside the full sampled trajectory.
         const double gamma = planner_params_["time_weight"];
         const bool use_min_snap = planner_params_["min_snap"] != 0;
         const bool use_poly = use_min_snap || planner_params_["quintic"] != 0;
@@ -282,14 +339,19 @@ namespace ps
         {
             // Optimize S -> C -> G jointly. Keep the feasible prefix if the tail fails.
             Eigen::Index via = 0;
-            const auto feasible = [&](MatDf& samples) { return action->isFeasible(samples, 0); };
-            // A curved 3D tail may clear a wall even when its straight chord cannot.
+            const auto feasible = [&](MatDf &samples)
+            { return action->isFeasible(samples, 0); };
+            // In 2D, quickly bail out if the straight tail C -> G is blocked.
+            // (In 3D, a curved spline tail may still clear a wall even when its chord cannot.)
             if (next.size() == 2 && next != lookahead_goal_ &&
                 action->optimize(next, lookahead_goal_).size() == 0)
                 return prefix;
+
+            // --- Branch 2A: 5D/6D quadrotor attitude search (x, y, z, roll, pitch[, yaw]) ---
             if (next.size() >= 5)
             {
-                // Search stores (x,y,z,roll,pitch[,yaw]), while trajectory samples contain xyz.
+                // Extract 3D positions for trajectory samples and convert C's attitude into a
+                // fixed physical acceleration vector via differential flatness.
                 const StateVarsType goal(lookahead_goal_.begin(), lookahead_goal_.begin() + 3);
                 const StateVarsType waypoint(next.begin(), next.begin() + 3);
                 const double next_yaw = next.size() >= 6 ? next[5] : 0.0;
@@ -297,223 +359,219 @@ namespace ps
                 const auto spacing = planner_params_.find("flight_spacing");
                 const double resolution = spacing == planner_params_.end() ? 0.5 : spacing->second;
 
-                auto solveAttitude = [&](auto path_tag) -> bool {
+                // Templated helper shared by both QuinticPath<3> and MinSnapPath<3>.
+                // Returns true only when the COMPLETE S -> ... -> C -> G trajectory is feasible.
+                auto solveAttitude = [&](auto path_tag) -> bool
+                {
                     using Path3 = typename decltype(path_tag)::type;
-                    auto refine = [&](Path3& path, MatDf& points) {
+                    // Optional log-duration optimization on complete feasible trajectories (when gamma > 0).
+                    auto refine = [&](Path3 &path, MatDf &points)
+                    {
                         if (gamma <= 0 || !planner_params_["optimize_times"])
                             return;
-                        const auto check = [&](const MatDf& trial, const FlightTiming& flight) {
+                        const auto check = [&](const MatDf &trial, const FlightTiming &flight)
+                        {
                             return !flight_checker_ || flight_checker_(trial, flight);
                         };
                         path.refineTimes(gamma, *flight_limits_, feasible, check, points, via, timing);
                     };
 
-                    if (planner_params_["parallel_windows"] || planner_params_["multi_attitude"] || next.size() == 6)
+                    // Unified 5D/6D flow (single window is simply a 1-waypoint case of multi-window):
+                    // preserve every ancestor window's prescribed acceleration and yaw.
+                    // 2A-i: Collect discrete ancestor poses in start -> ... -> state -> C order.
+                    std::vector<StateVarsType> chain;
+                    for (auto *node : getStateAncestors(state, true))
+                        chain.push_back(node->GetStateVars());
+                    chain.push_back(next);
+
+                    // 2A-ii: Optional greedy shortcutting over zero-attitude 3D waypoints.
+                    // Always preserves start, C, and any intermediate waypoint with nonzero roll/pitch.
+                    std::vector<StateVarsType> selected;
+                    if (planner_params_["shortcut_ancestors"] && chain.size() > 2)
                     {
-                        // Collect discrete ancestor poses from start through C.
-                        std::vector<StateVarsType> chain;
-                        for (auto* node : getStateAncestors(state, true))
-                            chain.push_back(node->GetStateVars());
-                        chain.push_back(next);
-
-                        // Optional INSAT obstacle-aware shortcutting over zero-attitude 3D waypoints,
-                        // always preserving start, candidate C, and any non-zero attitude (window) waypoint.
-                        std::vector<StateVarsType> selected;
-                        if (planner_params_["shortcut_ancestors"] && chain.size() > 2)
+                        size_t cur = 0;
+                        selected.push_back(chain.front());
+                        while (cur + 1 < chain.size())
                         {
-                            size_t cur = 0;
-                            selected.push_back(chain.front());
-                            while (cur + 1 < chain.size())
+                            size_t best_next = cur + 1;
+                            for (size_t probe = cur + 1; probe < chain.size(); ++probe)
                             {
-                                size_t best_next = cur + 1;
-                                for (size_t probe = cur + 1; probe < chain.size(); ++probe)
+                                // Do not jump past an intermediate waypoint with prescribed attitude.
+                                if (probe > cur + 1)
                                 {
-                                    // Do not jump past an intermediate waypoint with prescribed attitude.
-                                    if (probe > cur + 1)
-                                    {
-                                        const auto& prev = chain[probe - 1];
-                                        if (std::abs(prev[3]) > 1e-9 || std::abs(prev[4]) > 1e-9)
-                                            break;
-                                    }
-                                    if (action->optimize(chain[cur], chain[probe]).disc_traj_.cols() > 0)
-                                        best_next = probe;
+                                    const auto &prev = chain[probe - 1];
+                                    if (std::abs(prev[3]) > 1e-9 || std::abs(prev[4]) > 1e-9)
+                                        break;
                                 }
-                                selected.push_back(chain[best_next]);
-                                cur = best_next;
+                                if (action->optimize(chain[cur], chain[probe]).disc_traj_.cols() > 0)
+                                    best_next = probe;
                             }
+                            selected.push_back(chain[best_next]);
+                            cur = best_next;
                         }
-                        else
-                        {
-                            selected = std::move(chain);
-                        }
-
-                        const bool constrain_normal = true;
-                        std::vector<Eigen::Vector3d> positions, accelerations;
-                        std::vector<double> yaws;
-                        positions.reserve(selected.size() + 1);
-                        accelerations.reserve(selected.size() + 1);
-                        yaws.reserve(selected.size() + 1);
-                        for (const auto& pose : selected)
-                        {
-                            positions.emplace_back(pose[0], pose[1], pose[2]);
-                            const double pyaw = pose.size() >= 6 ? pose[5] : 0.0;
-                            accelerations.push_back(Quadrotor::waypointAcceleration(pose[3], pose[4], pyaw));
-                            yaws.push_back(pyaw);
-                        }
-                        const size_t candidate = positions.size() - 1;
-                        if (goal != waypoint)
-                        {
-                            positions.emplace_back(goal[0], goal[1], goal[2]);
-                            accelerations.push_back(Eigen::Vector3d::Zero());
-                            yaws.push_back(lookahead_goal_.size() >= 6 ? lookahead_goal_[5] : 0.0);
-                        }
-
-                        const bool parallel_cruise = true;
-                        Path3 joint(positions, accelerations, candidate, resolution,
-                                    constrain_normal, yaws, parallel_cruise);
-                        const auto savePrefix = [&]() {
-                            if (timing.segment_times.size() >= candidate)
-                                prefix.prefix_times.assign(timing.segment_times.begin(),
-                                                           timing.segment_times.begin() + candidate);
-                            if (timing.knot_velocities.size() >= candidate + 1)
-                                prefix.prefix_velocities.assign(timing.knot_velocities.begin(),
-                                                                timing.knot_velocities.begin() + candidate + 1);
-                        };
-
-                        bool sampled_full = false;
-                        bool complete = false;
-                        const bool skip_blocked_tail = planner_params_["shortcut_ancestors"] &&
-                                                       goal != waypoint &&
-                                                       action->optimize(next, lookahead_goal_).disc_traj_.cols() == 0;
-                        if (!skip_blocked_tail)
-                        {
-                            if constexpr (std::is_same_v<Path3, QuinticPath<3>>)
-                            {
-                                if (parent_edge && planner_params_["repair_prefix"])
-                                {
-                                    const auto parent = parent_edge->GetTraj();
-                                    sampled_full = joint.repair(parent.prefix_times, parent.prefix_velocities,
-                                                                *flight_limits_, feasible, full.disc_traj_, via, timing)
-                                                   && full.disc_traj_.cols() >= parent.disc_traj_.cols()
-                                                   && full.disc_traj_.leftCols(parent.disc_traj_.cols()).isApprox(parent.disc_traj_);
-                                    complete = sampled_full && (!flight_checker_ || flight_checker_(full.disc_traj_, timing));
-                                }
-                            }
-                            if (!complete)
-                            {
-                                timing.repaired = false;
-                                sampled_full = joint.sampleConstrained(acceleration, feasible, full.disc_traj_, via,
-                                                                       flight_limits_.value(), timing, next_yaw);
-                                complete = sampled_full && (!flight_checker_ || flight_checker_(full.disc_traj_, timing));
-                            }
-                        }
-                        if (!complete)
-                        {
-                            if (goal == waypoint)
-                                return false;
-                            // Stage 1 fallback: if full trajectory was obstacle-free and only a later window
-                            // rejected the tail, retain the moving prefix up to C.
-                            if (sampled_full)
-                            {
-                                prefix.disc_traj_ = full.disc_traj_.leftCols(via + 1);
-                                savePrefix();
-                                FlightTiming prefix_timing = timing;
-                                prefix_timing.samples.conservativeResize(Eigen::NoChange, via + 1);
-                                if (!flight_checker_ || flight_checker_(prefix.disc_traj_, prefix_timing))
-                                {
-                                    prefix_cost = gamma > 0
-                                        ? prefix_timing.prefix_integral + gamma * prefix_timing.prefix_duration
-                                        : action->getCost(prefix);
-                                    return false; // Prefix valid, tail incomplete (do not update global goal).
-                                }
-                                prefix = {};
-                                return false;
-                            }
-                            // Stage 2 fallback: tail hit a downstream 3D obstacle; solve S -> ... -> C alone.
-                            positions.resize(candidate + 1);
-                            accelerations.resize(candidate + 1);
-                            yaws.resize(candidate + 1);
-                            Path3 partial(positions, accelerations, candidate, resolution,
-                                          constrain_normal, yaws, parallel_cruise);
-                            FlightTiming partial_timing;
-                            if (!partial.sampleConstrained(acceleration, feasible, prefix.disc_traj_, via,
-                                                           flight_limits_.value(), partial_timing, next_yaw) ||
-                                (flight_checker_ && !flight_checker_(prefix.disc_traj_, partial_timing)))
-                            {
-                                prefix = {};
-                                return false;
-                            }
-                            timing = std::move(partial_timing);
-                            savePrefix();
-                            prefix_cost = gamma > 0
-                                ? timing.objective(gamma)
-                                : action->getCost(prefix);
-                            return false; // Prefix valid, tail incomplete.
-                        }
-                        refine(joint, full.disc_traj_);
-                        savePrefix();
-                        return true;
                     }
                     else
                     {
-                        Path3 path(prefix.disc_traj_, goal, resolution);
-                        if (!path.sampleConstrained(acceleration, feasible, full.disc_traj_, via,
-                                                    flight_limits_.value(), timing, next_yaw) ||
-                            (flight_checker_ && !flight_checker_(full.disc_traj_, timing)))
+                        selected = std::move(chain);
+                    }
+
+                    // 2A-iii: Convert selected poses into knot positions, accelerations, and yaws,
+                    // then append goal G if C != G.
+                    const bool constrain_normal = true;
+                    std::vector<Eigen::Vector3d> positions, accelerations;
+                    std::vector<double> yaws;
+                    positions.reserve(selected.size() + 1);
+                    accelerations.reserve(selected.size() + 1);
+                    yaws.reserve(selected.size() + 1);
+                    for (const auto &pose : selected)
+                    {
+                        positions.emplace_back(pose[0], pose[1], pose[2]);
+                        const double pyaw = pose.size() >= 6 ? pose[5] : 0.0;
+                        accelerations.push_back(Quadrotor::waypointAcceleration(pose[3], pose[4], pyaw));
+                        yaws.push_back(pyaw);
+                    }
+                    const size_t candidate = positions.size() - 1;
+                    if (goal != waypoint)
+                    {
+                        positions.emplace_back(goal[0], goal[1], goal[2]);
+                        accelerations.push_back(Eigen::Vector3d::Zero());
+                        yaws.push_back(lookahead_goal_.size() >= 6 ? lookahead_goal_[5] : 0.0);
+                    }
+
+                    // 2A-iv: Construct the joint solver; savePrefix() caches S -> C timing/velocities
+                    // so child nodes can reuse them when --repair is enabled.
+                    const bool parallel_cruise = true;
+                    Path3 joint(positions, accelerations, candidate, resolution,
+                                constrain_normal, yaws, parallel_cruise);
+                    const auto savePrefix = [&]()
+                    {
+                        if (timing.segment_times.size() >= candidate)
+                            prefix.prefix_times.assign(timing.segment_times.begin(),
+                                                       timing.segment_times.begin() + candidate);
+                        if (timing.knot_velocities.size() >= candidate + 1)
+                            prefix.prefix_velocities.assign(timing.knot_velocities.begin(),
+                                                            timing.knot_velocities.begin() + candidate + 1);
+                    };
+
+                    // 2A-v: Try solving the full trajectory S -> ... -> C -> G.
+                    // (`sampled_full`: obstacle-free & dynamically valid; `complete`: also passes flight_checker_.)
+                    bool sampled_full = false;
+                    bool complete = false;
+                    const bool skip_blocked_tail = planner_params_["shortcut_ancestors"] &&
+                                                   goal != waypoint &&
+                                                   action->optimize(next, lookahead_goal_).disc_traj_.cols() == 0;
+                    if (!skip_blocked_tail)
+                    {
+                        // Warm-start repair (Quintic + --repair): reuse parent polynomial prefix verbatim.
+                        if constexpr (std::is_same_v<Path3, QuinticPath<3>>)
                         {
-                            if (waypoint == goal)
+                            if (parent_edge && planner_params_["repair_prefix"])
                             {
-                                prefix = {};
-                                return false;
+                                const auto parent = parent_edge->GetTraj();
+                                sampled_full = joint.repair(parent.prefix_times, parent.prefix_velocities,
+                                                            *flight_limits_, feasible, full.disc_traj_, via, timing) &&
+                                               full.disc_traj_.cols() >= parent.disc_traj_.cols() && full.disc_traj_.leftCols(parent.disc_traj_.cols()).isApprox(parent.disc_traj_);
+                                complete = sampled_full && (!flight_checker_ || flight_checker_(full.disc_traj_, timing));
                             }
-                            Path3 partial(prefix.disc_traj_, waypoint, resolution);
-                            if (!partial.sampleConstrained(acceleration, feasible, prefix.disc_traj_,
-                                                           via, flight_limits_.value(), timing, next_yaw) ||
-                                (flight_checker_ && !flight_checker_(prefix.disc_traj_, timing)))
+                        }
+                        // Cold solve (or fallback if repair failed): lock C's acceleration and scale durations.
+                        if (!complete)
+                        {
+                            timing.repaired = false;
+                            sampled_full = joint.sampleConstrained(acceleration, feasible, full.disc_traj_, via,
+                                                                   flight_limits_.value(), timing, next_yaw);
+                            complete = sampled_full && (!flight_checker_ || flight_checker_(full.disc_traj_, timing));
+                        }
+                    }
+
+                    // 2A-vi: If the full trajectory failed, still try to salvage a valid prefix S -> ... -> C
+                    // so search can keep expanding forward from C (without updating global goal G).
+                    if (!complete)
+                    {
+                        if (goal == waypoint)
+                            return false;
+                        // Stage 1 fallback: if full trajectory was obstacle-free and only a later window
+                        // rejected the tail, retain the moving prefix up to C.
+                        if (sampled_full)
+                        {
+                            prefix.disc_traj_ = full.disc_traj_.leftCols(via + 1);
+                            savePrefix();
+                            FlightTiming prefix_timing = timing;
+                            prefix_timing.samples.conservativeResize(Eigen::NoChange, via + 1);
+                            if (!flight_checker_ || flight_checker_(prefix.disc_traj_, prefix_timing))
                             {
-                                prefix = {};
-                                return false;
+                                prefix_cost = gamma > 0
+                                                  ? prefix_timing.prefix_integral + gamma * prefix_timing.prefix_duration
+                                                  : action->getCost(prefix);
+                                return false; // Prefix valid, tail incomplete (do not update global goal).
                             }
-                            prefix_cost = gamma > 0
-                                ? timing.prefix_integral + gamma * timing.prefix_duration
-                                : action->getCost(prefix);
+                            prefix = {};
                             return false;
                         }
-                        refine(path, full.disc_traj_);
-                        return true;
+                        // Stage 2 fallback: tail hit a downstream 3D obstacle; solve S -> ... -> C alone.
+                        positions.resize(candidate + 1);
+                        accelerations.resize(candidate + 1);
+                        yaws.resize(candidate + 1);
+                        Path3 partial(positions, accelerations, candidate, resolution,
+                                      constrain_normal, yaws, parallel_cruise);
+                        FlightTiming partial_timing;
+                        if (!partial.sampleConstrained(acceleration, feasible, prefix.disc_traj_, via,
+                                                       flight_limits_.value(), partial_timing, next_yaw) ||
+                            (flight_checker_ && !flight_checker_(prefix.disc_traj_, partial_timing)))
+                        {
+                            prefix = {};
+                            return false;
+                        }
+                        timing = std::move(partial_timing);
+                        savePrefix();
+                        prefix_cost = gamma > 0
+                                          ? timing.objective(gamma)
+                                          : action->getCost(prefix);
+                        return false; // Prefix valid, tail incomplete.
                     }
+                    refine(joint, full.disc_traj_);
+                    savePrefix();
+                    return true;
                 };
 
-                struct QuinticTag { using type = QuinticPath<3>; };
-                struct MinSnapTag { using type = MinSnapPath<3>; };
+                // Dispatch to the selected polynomial backend (MinSnap degree-7 C^3 or Quintic degree-5).
+                struct QuinticTag
+                {
+                    using type = QuinticPath<3>;
+                };
+                struct MinSnapTag
+                {
+                    using type = MinSnapPath<3>;
+                };
                 const bool full_ready = use_min_snap ? solveAttitude(MinSnapTag{}) : solveAttitude(QuinticTag{});
                 if (!full_ready)
                     return prefix;
             }
+            // --- Branch 2B: Position-only 2D/3D search (no roll/pitch/yaw in state) ---
             else
             {
                 bool valid = false;
                 if (use_min_snap)
                 {
                     valid = next.size() == 3
-                        ? MinSnapPath<3>(prefix.disc_traj_, lookahead_goal_).sample(
-                            feasible, full.disc_traj_, via, flight_limits_ ? &*flight_limits_ : nullptr, &timing)
-                        : MinSnapPath<2>(prefix.disc_traj_, lookahead_goal_).sample(feasible, full.disc_traj_, via);
+                                ? MinSnapPath<3>(prefix.disc_traj_, lookahead_goal_).sample(feasible, full.disc_traj_, via, flight_limits_ ? &*flight_limits_ : nullptr, &timing)
+                                : MinSnapPath<2>(prefix.disc_traj_, lookahead_goal_).sample(feasible, full.disc_traj_, via);
                 }
                 else
                 {
                     valid = next.size() == 3
-                        ? QuinticPath<3>(prefix.disc_traj_, lookahead_goal_).sample(
-                            feasible, full.disc_traj_, via, flight_limits_ ? &*flight_limits_ : nullptr, &timing)
-                        : QuinticPath<2>(prefix.disc_traj_, lookahead_goal_).sample(feasible, full.disc_traj_, via);
+                                ? QuinticPath<3>(prefix.disc_traj_, lookahead_goal_).sample(feasible, full.disc_traj_, via, flight_limits_ ? &*flight_limits_ : nullptr, &timing)
+                                : QuinticPath<2>(prefix.disc_traj_, lookahead_goal_).sample(feasible, full.disc_traj_, via);
                 }
                 if (!valid)
                     return prefix;
             }
+            // Split the solved full trajectory at C (`via`) to get the S -> C prefix and its cost.
             prefix.disc_traj_ = full.disc_traj_.leftCols(via + 1);
             prefix_cost = gamma > 0 ? timing.prefix_integral + gamma * timing.prefix_duration
                                     : action->getCost(prefix);
         }
+        // --- Branch 2C: Non-polynomial fallback (piecewise-linear tail C -> G) ---
         else if (next != lookahead_goal_)
         {
             auto tail = action->optimize(next, lookahead_goal_);
@@ -524,9 +582,14 @@ namespace ps
             full.disc_traj_ << prefix.disc_traj_, tail.disc_traj_.rightCols(points - 1);
         }
 
+        // =========================================================================
+        // Step 3: Score full S -> C -> G trajectory and update the goal in OPEN.
+        // =========================================================================
+        // Score the complete S -> C -> G trajectory: J (when gamma > 0) or geometric path length.
         const double full_cost = gamma > 0 ? timing.objective(gamma) : action->getCost(full);
         if (full_cost < lookahead_cost_)
         {
+            // Record the new best incumbent solution and its generating prefix/action metadata.
             lookahead_cost_ = full_cost;
             lookahead_prefix_cost_ = prefix_cost;
             lookahead_waypoint_ = next;
@@ -535,6 +598,8 @@ namespace ps
             flight_timing_ = std::move(timing);
             soln_traj_ = std::move(full);
 
+            // Push/update the exact goal in OPEN with f = g = full_cost (h = 0) so it competes
+            // fairly with remaining non-goal expansions before Plan() terminates.
             auto goal_candidate = constructInsatState(lookahead_goal_);
             if (!goal_candidate->IsVisited() && goal_candidate->GetGValue() > full_cost)
             {
@@ -547,6 +612,7 @@ namespace ps
                     insat_state_open_list_.push(goal_candidate);
             }
         }
+        // Return the S -> C prefix; caller updateState() uses prefix_cost to update g(C).
         return prefix;
     }
 
@@ -636,8 +702,8 @@ namespace ps
                                 // Use the prefix and connection point to generate a full S -> C candidate.
                                 traj = action_ptr->optimize(
                                     anc->GetIncomingInsatEdgePtr()->GetTraj(), // Existing prefix S -> anc
-                                    anc->GetStateVars(),                     // Connection point, e.g. A
-                                    successor_state_ptr->GetStateVars());     // Same successor C for every attempt
+                                    anc->GetStateVars(),                       // Connection point, e.g. A
+                                    successor_state_ptr->GetStateVars());      // Same successor C for every attempt
 
                                 // The incremental cost is the full candidate cost minus the prefix cost.
                                 inc_cost = action_ptr->getCost(traj) - action_ptr->getCost(
@@ -647,9 +713,9 @@ namespace ps
                             {
                                 // At the start, generate the S -> C candidate with an empty prefix.
                                 traj = action_ptr->optimize(
-                                    TrajType(),                               // Empty prefix
-                                    anc->GetStateVars(),                      // Start state S
-                                    successor_state_ptr->GetStateVars());     // Same successor C
+                                    TrajType(),                           // Empty prefix
+                                    anc->GetStateVars(),                  // Start state S
+                                    successor_state_ptr->GetStateVars()); // Same successor C
 
                                 // With an empty prefix, the incremental cost is the full trajectory cost.
                                 inc_cost = action_ptr->getCost(traj);
