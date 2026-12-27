@@ -127,8 +127,18 @@ bool PinsatPlanner::Plan()
                 // cout << "--------------------------------------------------------" << endl;            
                 
                 // Construct path
+                const bool flight_mode = planner_params_.count("flight_mode") && planner_params_["flight_mode"] > 0.0;
                 goal_state_ptr_ = curr_edge_ptr->lowD_parent_state_ptr_;
-                constructPlan(goal_state_ptr_);   
+                if (!flight_mode)
+                    constructPlan(goal_state_ptr_);
+                else if (soln_traj_.disc_traj_.cols() < 2)
+                {
+                    terminate_ = true;
+                    recheck_flag_ = true;
+                    lock_.unlock();
+                    exit();
+                    return false;
+                }
                 terminate_ = true;
                 recheck_flag_ = true;
                 lock_.unlock();
@@ -207,6 +217,12 @@ void PinsatPlanner::initialize()
 
     // Reset goal state
     goal_state_ptr_ = NULL;
+    lookahead_cost_ = DINF;
+    lookahead_prefix_cost_ = DINF;
+    lookahead_parent_ = nullptr;
+    lookahead_action_ = nullptr;
+    soln_traj_ = {};
+    flight_timing_ = {};
 
     // Reset h_min
     h_val_min_ = DINF;
@@ -372,10 +388,31 @@ void PinsatPlanner::expandEdge(InsatEdgePtrType insat_edge_ptr, int thread_id)
             double cost = 0, inc_cost = 0;
             bool root=true;
             auto ancestors = insat_edge_ptr->lowD_parent_state_ptr_->GetAncestors();
-         
+            const bool flight_mode = planner_params_.count("flight_mode") && planner_params_["flight_mode"] > 0.0;
+            std::vector<StateVarsType> flight_chain;
+            PinsatBranchResult flight_res;
+            if (flight_mode)
+            {
+                auto rev_anc = getStateAncestors(insat_edge_ptr->lowD_parent_state_ptr_, true);
+                flight_chain.reserve(rev_anc.size() + 1);
+                for (auto* node : rev_anc)
+                    flight_chain.push_back(node->GetStateVars());
+                flight_chain.push_back(successor_state_ptr->GetStateVars());
+            }
+
             lock_.unlock();
 
-            if (planner_params_["smart_opt"] == true)
+            if (flight_mode)
+            {
+                flight_res = evaluatePinsatBranch(flight_chain, action_ptr, thread_id);
+                if (flight_res.prefix_valid)
+                {
+                    traj = flight_res.prefix_traj;
+                    inc_cost = flight_res.prefix_cost;
+                    best_anc = start_state_ptr_;
+                }
+            }
+            else if (planner_params_["smart_opt"] == true)
             {
                 std::vector<StateVarsType> anc_states;
                 for (auto& anc: ancestors)
@@ -460,10 +497,48 @@ void PinsatPlanner::expandEdge(InsatEdgePtrType insat_edge_ptr, int thread_id)
             }
             lock_.lock();
 
+            if (flight_mode && flight_res.complete && flight_res.full_cost < lookahead_cost_)
+            {
+                lookahead_cost_ = flight_res.full_cost;
+                lookahead_prefix_cost_ = flight_res.prefix_cost;
+                lookahead_waypoint_ = successor_state_ptr->GetStateVars();
+                lookahead_parent_ = insat_edge_ptr->lowD_parent_state_ptr_;
+                lookahead_action_ = action_ptr;
+                flight_timing_ = std::move(flight_res.full_timing);
+                soln_traj_ = std::move(flight_res.full_traj);
+
+                auto goal_cand = constructInsatState(lookahead_goal_);
+                if (!goal_cand->IsVisited() && goal_cand->GetGValue() > lookahead_cost_)
+                {
+                    goal_cand->SetGValue(lookahead_cost_);
+                    goal_cand->SetHValue(0.0);
+                    goal_cand->SetFValue(lookahead_cost_);
+                    auto edge_temp = Edge(goal_cand, dummy_action_ptr_);
+                    auto edge_key = getEdgeKey(&edge_temp);
+                    auto it_edge = edge_map_.find(edge_key);
+                    InsatEdgePtrType proxy_goal;
+                    if (it_edge == edge_map_.end())
+                    {
+                        proxy_goal = new InsatEdge(goal_cand, dummy_action_ptr_);
+                        edge_map_.insert(make_pair(edge_key, proxy_goal));
+                    }
+                    else
+                    {
+                        proxy_goal = dynamic_cast<InsatEdgePtrType>(it_edge->second);
+                    }
+                    proxy_goal->expansion_priority_ = lookahead_cost_;
+                    if (edge_open_list_.contains(proxy_goal))
+                        edge_open_list_.decrease(proxy_goal);
+                    else
+                        edge_open_list_.push(proxy_goal);
+                    recheck_flag_ = true;
+                }
+            }
+
 //            if (traj.size() != 0)
             if (traj.disc_traj_.cols()>2)
             {
-                cost = action_ptr->getCost(traj);
+                cost = flight_mode ? flight_res.prefix_cost : action_ptr->getCost(traj);
                 double new_g_val = cost;
                 
                 if (successor_state_ptr->GetGValue() > new_g_val)

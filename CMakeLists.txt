@@ -18,7 +18,8 @@ target_link_libraries(quintic_3d PRIVATE Eigen3::Eigen)
 add_executable(run_insat_nav_3d
     examples/insat/quadrotor_3d/run_insat_nav_3d.cpp
     src/common/State.cpp src/common/Edge.cpp src/common/insat/InsatEdge.cpp
-    src/planners/Planner.cpp src/planners/insat/InsatPlanner.cpp)
+    src/planners/Planner.cpp src/planners/GepasePlanner.cpp src/planners/EpasePlanner.cpp
+    src/planners/insat/InsatPlanner.cpp src/planners/insat/PinsatPlanner.cpp)
 target_include_directories(run_insat_nav_3d PRIVATE include)
 target_compile_definitions(run_insat_nav_3d PRIVATE INSAT_2D_ONLY)
 target_link_libraries(run_insat_nav_3d PRIVATE Eigen3::Eigen pthread)

@@ -215,23 +215,182 @@ namespace ps
         }
     }
 
-    TrajType InsatPlanner::generateLookaheadPrefix(InsatStatePtrType state, InsatStatePtrType successor,
+    InsatPlanner::PinsatBranchResult InsatPlanner::evaluatePinsatBranch(
+    const std::vector<StateVarsType>& chain,
+    const InsatActionPtrType& action,
+    int thread_id) const
+{
+    PinsatBranchResult out;
+    if (chain.size() < 2 || lookahead_goal_.empty() || !flight_limits_.has_value())
+        return out;
+
+    const auto it_gamma = planner_params_.find("time_weight");
+    const double gamma = it_gamma != planner_params_.end() ? it_gamma->second : 0.0;
+    const auto it_snap = planner_params_.find("min_snap");
+    const bool use_min_snap = it_snap != planner_params_.end() && it_snap->second > 0.0;
+    const auto it_hop = planner_params_.find("hop_time");
+    const bool use_hop = it_hop != planner_params_.end() && it_hop->second > 0.0;
+    const auto it_spacing = planner_params_.find("flight_spacing");
+    const double resolution = it_spacing != planner_params_.end() && it_spacing->second > 0.0
+                                  ? it_spacing->second
+                                  : 0.5;
+    const auto it_short = planner_params_.find("shortcut_ancestors");
+    const bool do_shortcut = it_short != planner_params_.end() && it_short->second > 0.0;
+
+    // Optional greedy shortcutting over zero-attitude intermediate 3D waypoints.
+    std::vector<StateVarsType> selected;
+    if (do_shortcut && chain.size() > 2)
+    {
+        size_t cur = 0;
+        selected.push_back(chain.front());
+        while (cur + 1 < chain.size())
+        {
+            size_t best_next = cur + 1;
+            for (size_t probe = cur + 1; probe < chain.size(); ++probe)
+            {
+                if (probe > cur + 1)
+                {
+                    const auto& prev = chain[probe - 1];
+                    if (prev.size() >= 5 && (std::abs(prev[3]) > 1e-9 || std::abs(prev[4]) > 1e-9))
+                        break;
+                }
+                if (action->optimize(chain[cur], chain[probe], thread_id).disc_traj_.cols() > 0)
+                    best_next = probe;
+            }
+            selected.push_back(chain[best_next]);
+            cur = best_next;
+        }
+    }
+    else
+    {
+        selected = chain;
+    }
+
+    const StateVarsType& next = selected.back();
+    const Eigen::Vector3d waypoint(next[0], next[1], next[2]);
+    const Eigen::Vector3d goal(lookahead_goal_[0], lookahead_goal_[1], lookahead_goal_[2]);
+    const double next_roll = next.size() >= 5 ? next[3] : 0.0;
+    const double next_pitch = next.size() >= 5 ? next[4] : 0.0;
+    const double next_yaw = next.size() >= 6 ? next[5] : 0.0;
+    const Eigen::Vector3d acceleration = Quadrotor::waypointAcceleration(next_roll, next_pitch, next_yaw);
+
+    std::vector<Eigen::Vector3d> positions, accelerations;
+    std::vector<double> yaws;
+    positions.reserve(selected.size() + 1);
+    accelerations.reserve(selected.size() + 1);
+    yaws.reserve(selected.size() + 1);
+    for (const auto& pose : selected)
+    {
+        positions.emplace_back(pose[0], pose[1], pose[2]);
+        const double pr = pose.size() >= 5 ? pose[3] : 0.0;
+        const double pp = pose.size() >= 5 ? pose[4] : 0.0;
+        const double py = pose.size() >= 6 ? pose[5] : 0.0;
+        accelerations.push_back(Quadrotor::waypointAcceleration(pr, pp, py));
+        yaws.push_back(py);
+    }
+    const size_t candidate = positions.size() - 1;
+    if ((goal - waypoint).norm() > 1e-9)
+    {
+        positions.emplace_back(goal[0], goal[1], goal[2]);
+        accelerations.push_back(Eigen::Vector3d::Zero());
+        yaws.push_back(lookahead_goal_.size() >= 6 ? lookahead_goal_[5] : 0.0);
+    }
+
+    const auto feasible = [&](MatDf& points) { return action->isFeasible(points, thread_id); };
+
+    auto solveWith = [&](auto path_tag) {
+        using Path3 = typename decltype(path_tag)::type;
+        Path3 joint(positions, accelerations, candidate, resolution, true, yaws, true);
+        if constexpr (std::is_same_v<Path3, MinSnapPath<3>>)
+            joint.setHopTimeAllocation(use_hop, gamma);
+
+        Eigen::Index via = 0;
+        FlightTiming timing;
+        MatDf full_pts;
+        bool sampled_full = joint.sampleConstrained(acceleration, feasible, full_pts, via,
+                                                    flight_limits_.value(), timing, next_yaw);
+        bool complete = sampled_full && (!flight_checker_ || flight_checker_(full_pts, timing));
+        if (complete)
+        {
+            out.complete = true;
+            out.prefix_valid = true;
+            out.full_traj.disc_traj_ = full_pts;
+            out.prefix_traj.disc_traj_ = full_pts.leftCols(via + 1);
+            out.full_timing = std::move(timing);
+            out.full_cost = gamma > 0.0 ? out.full_timing.objective(gamma) : action->getCost(out.full_traj, thread_id);
+            out.prefix_cost = gamma > 0.0
+                                  ? out.full_timing.prefix_integral + gamma * out.full_timing.prefix_duration
+                                  : action->getCost(out.prefix_traj, thread_id);
+            return;
+        }
+        if ((goal - waypoint).norm() <= 1e-9)
+            return;
+
+        if (sampled_full)
+        {
+            MatDf pre_pts = full_pts.leftCols(via + 1);
+            FlightTiming pre_timing = timing;
+            pre_timing.samples.conservativeResize(Eigen::NoChange, via + 1);
+            if (!flight_checker_ || flight_checker_(pre_pts, pre_timing))
+            {
+                out.prefix_valid = true;
+                out.prefix_traj.disc_traj_ = std::move(pre_pts);
+                out.prefix_cost = gamma > 0.0
+                                      ? pre_timing.prefix_integral + gamma * pre_timing.prefix_duration
+                                      : action->getCost(out.prefix_traj, thread_id);
+                return;
+            }
+        }
+
+        // Solve prefix S -> ... -> C alone as fallback so search can expand through C.
+        positions.resize(candidate + 1);
+        accelerations.resize(candidate + 1);
+        yaws.resize(candidate + 1);
+        Path3 partial(positions, accelerations, candidate, resolution, true, yaws, true);
+        if constexpr (std::is_same_v<Path3, MinSnapPath<3>>)
+            partial.setHopTimeAllocation(use_hop, gamma);
+        MatDf pre_pts;
+        FlightTiming pre_timing;
+        if (partial.sampleConstrained(acceleration, feasible, pre_pts, via,
+                                      flight_limits_.value(), pre_timing, next_yaw) &&
+            (!flight_checker_ || flight_checker_(pre_pts, pre_timing)))
+        {
+            out.prefix_valid = true;
+            out.prefix_traj.disc_traj_ = std::move(pre_pts);
+            out.prefix_cost = gamma > 0.0
+                                  ? pre_timing.prefix_integral + gamma * pre_timing.prefix_duration
+                                  : action->getCost(out.prefix_traj, thread_id);
+        }
+    };
+
+    struct QTag { using type = QuinticPath<3>; };
+    struct MTag { using type = MinSnapPath<3>; };
+    if (use_min_snap)
+        solveWith(MTag{});
+    else
+        solveWith(QTag{});
+    return out;
+}
+
+TrajType InsatPlanner::generateLookaheadPrefix(InsatStatePtrType state, InsatStatePtrType successor,
                                                    const InsatActionPtrType &action, double &prefix_cost)
     {
         /*
          * Core INSAT lookahead step: given a candidate successor C proposed from `state`,
          * jointly optimize a trajectory S -> ... -> C -> G (using Quintic or MinSnap C^3).
          *
-         * Flow:
-         *   1. Build a collision-free geometric seed prefix S -> C (repairing from parent's
-         *      trajectory and relaxing toward the chord if the straight segment is blocked).
-         *   2. For 5D/6D attitude search, preserve prescribed accelerations/yaws along the
-         *      ancestor chain (optionally shortcutting free zero-attitude waypoints), solve
-         *      S -> ... -> C -> G via sampleConstrained(), and run flight_checker_ (windows).
-         *      If the tail fails, fall back to a feasible prefix S -> ... -> C without updating G.
-         *   3. For a complete feasible trajectory, optionally refine segment durations and score
-         *      full_cost (J = smoothness + gamma * T when gamma > 0, else path length). If it
-         *      beats lookahead_cost_, store it and push/decrease the goal in OPEN with f = g = full_cost.
+         * Flow (division of responsibilities):
+         *   - Step 1 (geometry only) : Build a collision-free seed prefix S -> C
+         *                              (direct line, or splice from parent trajectory + relax toward chord).
+         *   - Step 2 (core traj gen) : Two core calls inside Branch 2A (5D/6D quadrotor):
+         *       (1) sampleConstrained() -- generate collision-free Quintic/MinSnap trajectory
+         *                                  with locked waypoint attitudes & dynamic bounds.
+         *       (2) refine()            -- optimize segment durations T_k to minimize J
+         *                                  (currently log-duration search; natural hook for HOP).
+         *       If the tail C -> G fails, fall back to a feasible prefix S -> ... -> C without updating G.
+         *   - Step 3 (scoring & OPEN): Compute full_cost (J when gamma > 0, else path length). If it
+         *                              beats lookahead_cost_, save it and push/decrease the goal in OPEN
+         *                              with f = g = full_cost.
          *
          * Output:
          *   - prefix_cost (out-param): cost of the S -> C prefix, used by updateState() as g(C).
@@ -443,6 +602,8 @@ namespace ps
                     const bool parallel_cruise = true;
                     Path3 joint(positions, accelerations, candidate, resolution,
                                 constrain_normal, yaws, parallel_cruise);
+                    if constexpr (std::is_same_v<Path3, MinSnapPath<3>>)
+                        joint.setHopTimeAllocation(planner_params_["hop_time"] > 0.0, gamma);
                     const auto savePrefix = [&]()
                     {
                         if (timing.segment_times.size() >= candidate)
@@ -514,6 +675,8 @@ namespace ps
                         yaws.resize(candidate + 1);
                         Path3 partial(positions, accelerations, candidate, resolution,
                                       constrain_normal, yaws, parallel_cruise);
+                        if constexpr (std::is_same_v<Path3, MinSnapPath<3>>)
+                            partial.setHopTimeAllocation(planner_params_["hop_time"] > 0.0, gamma);
                         FlightTiming partial_timing;
                         if (!partial.sampleConstrained(acceleration, feasible, prefix.disc_traj_, via,
                                                        flight_limits_.value(), partial_timing, next_yaw) ||

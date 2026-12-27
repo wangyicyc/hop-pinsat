@@ -1,5 +1,6 @@
 #pragma once
 
+#include <planners/insat/opt/HopTimeAllocator.hpp>
 #include <planners/insat/opt/QuinticPath.hpp>
 #include <Eigen/Cholesky>
 #include <Eigen/Dense>
@@ -16,7 +17,7 @@ namespace ps
     // Minimizes sum_k \int_0^{T_k} ||p_k^{(4)}(t)||^2 dt over fixed waypoint positions
     // and optional prescribed waypoint accelerations/heading-aligned crossing velocities,
     // with free interior derivatives solved via Eigen LDLT.
-    template<int Dim = 3>
+    template <int Dim = 3>
     class MinSnapPath
     {
     public:
@@ -33,11 +34,13 @@ namespace ps
         double spacing_ = 0.5;
         bool multi_waypoint_ = false;
         bool constrain_normal_velocity_ = false;
+        bool use_hop_time_ = false;
+        double hop_gamma_ = 0.0;
         Point start_velocity_ = Point::Zero();
         Point goal_velocity_ = Point::Zero();
 
-        Eigen::VectorXd d0_;       // Fixed part of flattened [p_i, v_i, a_i, j_i] vector (size 4*Dim*n)
-        Eigen::VectorXd delta_d_;  // Optimal free part M * z_P^* (size 4*Dim*n)
+        Eigen::VectorXd d0_;      // Fixed part of flattened [p_i, v_i, a_i, j_i] vector (size 4*Dim*n)
+        Eigen::VectorXd delta_d_; // Optimal free part M * z_P^* (size 4*Dim*n)
         std::vector<Coeffs> coeffs_;
         double snap_integral_ = 0.0;
         double jerk_integral_ = 0.0;
@@ -47,8 +50,10 @@ namespace ps
 
         static double binom(int n, int k)
         {
-            if (k < 0 || k > n) return 0.0;
-            if (k == 0 || k == n) return 1.0;
+            if (k < 0 || k > n)
+                return 0.0;
+            if (k == 0 || k == n)
+                return 1.0;
             double res = 1.0;
             for (int i = 1; i <= k; ++i)
                 res = res * double(n - k + i) / double(i);
@@ -57,8 +62,8 @@ namespace ps
 
         // Exact continuous-time upper bound on ||sum_{m=0}^Order b_m u^m|| for u in [0, 1]
         // via conversion from monomial basis to Bernstein/Bezier control points.
-        template<int Order>
-        static double bezierMaxNorm(const std::array<Point, Order + 1>& mono)
+        template <int Order>
+        static double bezierMaxNorm(const std::array<Point, Order + 1> &mono)
         {
             double best = 0.0;
             for (int r = 0; r <= Order; ++r)
@@ -71,7 +76,7 @@ namespace ps
             return best;
         }
 
-        static double segmentSpeedBound(const Coeffs& c, double T)
+        static double segmentSpeedBound(const Coeffs &c, double T)
         {
             double vmax = 0.0;
             for (int j = 0; j <= 16; ++j)
@@ -81,7 +86,7 @@ namespace ps
 
         // Tight, continuous-time rigorous upper bounds over [0, T] combining dense sample
         // maxima with cubic-snap Bernstein convex-hull Taylor remainders over dt = T / steps.
-        static double segmentSnapBound(const Coeffs& c, double T)
+        static double segmentSnapBound(const Coeffs &c, double T)
         {
             std::array<Point, 4> s_mono;
             const double invT4 = 1.0 / (T * T * T * T);
@@ -133,14 +138,17 @@ namespace ps
             for (int j = 0; j < 8; ++j)
             {
                 A(4, j) = 1.0;
-                if (j >= 1) A(5, j) = double(j) * invT;
-                if (j >= 2) A(6, j) = double(j * (j - 1)) * invT2;
-                if (j >= 3) A(7, j) = double(j * (j - 1) * (j - 2)) * invT3;
+                if (j >= 1)
+                    A(5, j) = double(j) * invT;
+                if (j >= 2)
+                    A(6, j) = double(j * (j - 1)) * invT2;
+                if (j >= 3)
+                    A(7, j) = double(j * (j - 1) * (j - 2)) * invT3;
             }
             return A;
         }
 
-        static Point evalDeriv(const Coeffs& c, double u, double T, int order)
+        static Point evalDeriv(const Coeffs &c, double u, double T, int order)
         {
             Point val = Point::Zero();
             double scale = 1.0;
@@ -158,28 +166,52 @@ namespace ps
             return scale * val;
         }
 
+        // Assign heuristic initial durations T_i for each segment before solving the fixed-time QP.
+        // stretch scales all segments uniformly when sampleConstrained() retries after limit violations.
         void initDefaultDurations(double stretch = 1.0)
         {
+            // Total number of waypoints (knots); n waypoints form n - 1 segments.
             const size_t n = knots_.size();
+            // Clear any durations computed in a previous attempt.
             durations_.clear();
-            if (n < 2) return;
+            // Need at least 2 waypoints to form 1 segment.
+            if (n < 2)
+                return;
+            // Pre-allocate space for n - 1 segment durations.
             durations_.reserve(n - 1);
+            // Optional HOP time-optimal horizon selection (replaces the dist/25|50 heuristic).
+            if constexpr (Dim == 3)
+            {
+                if (use_hop_time_)
+                {
+                    durations_ = hop_time::allocateDurations(
+                        knots_, fix_accel_, fixed_accel_, hop_gamma_, 4, stretch, 0.1);
+                    return;
+                }
+            }
+            // Loop over each adjacent waypoint pair (knots_[i] -> knots_[i + 1]).
             for (size_t i = 0; i + 1 < n; ++i)
             {
+                // Straight-line Euclidean distance of segment i (meters).
                 const double dist = (knots_[i + 1] - knots_[i]).norm();
+
+                // True only if: multi-waypoint mode, interior segment (not first/last),
+                // and either endpoint has a fixed nonzero acceleration (e.g., tilted window pass).
                 const bool cruise = multi_waypoint_ && i > 0 && i + 2 < n &&
-                    ((fix_accel_[i] && fixed_accel_[i].squaredNorm() > 0.0) ||
-                     (fix_accel_[i + 1] && fixed_accel_[i + 1].squaredNorm() > 0.0));
+                                    ((fix_accel_[i] && fixed_accel_[i].squaredNorm() > 0.0) ||
+                                     (fix_accel_[i + 1] && fixed_accel_[i + 1].squaredNorm() > 0.0));
+                // Estimate T_i = dist / v_ref (50 m/s for interior cruise, 25 m/s otherwise),
+                // clamp to at least 0.1 s (avoid division by zero / ill-conditioned QP), then apply stretch.
                 durations_.push_back(stretch * std::max(0.1, dist / (cruise ? 50.0 : 25.0)));
             }
         }
 
         // Convert d(scale) into per-segment coefficients & integrals, preserving cruise velocity
         // & C^3 derivatives at attitude-constrained (window) knots while damping free 3D turn knots.
-        void buildCoeffs(double scale, std::vector<Coeffs>& out_coeffs,
-                         double& out_snap, double& out_jerk,
-                         double& out_prefix_snap, double& out_prefix_dur,
-                         std::vector<Eigen::Vector3d>& out_knot_vels) const
+        void buildCoeffs(double scale, std::vector<Coeffs> &out_coeffs,
+                         double &out_snap, double &out_jerk,
+                         double &out_prefix_snap, double &out_prefix_dur,
+                         std::vector<Eigen::Vector3d> &out_knot_vels) const
         {
             const size_t n = knots_.size();
             const size_t m = n - 1;
@@ -238,8 +270,8 @@ namespace ps
         }
 
     public:
-        MinSnapPath(const std::vector<Point>& knots,
-                    const std::vector<double>& durations = {})
+        MinSnapPath(const std::vector<Point> &knots,
+                    const std::vector<double> &durations = {})
             : knots_(knots),
               fix_accel_(knots.size(), false),
               fixed_accel_(knots.size(), Point::Zero()),
@@ -266,7 +298,7 @@ namespace ps
         }
 
         // Constrained multi-waypoint constructor matching QuinticPath.
-        MinSnapPath(const std::vector<Point>& knots, const std::vector<Point>& accelerations,
+        MinSnapPath(const std::vector<Point> &knots, const std::vector<Point> &accelerations,
                     size_t via, double spacing, bool constrain_normal_velocity = true,
                     std::vector<double> yaws = {}, bool parallel_cruise = true)
             : knots_(knots),
@@ -291,7 +323,7 @@ namespace ps
         }
 
         // Prefix + goal constructor matching QuinticPath (compresses collinear samples).
-        MinSnapPath(const MatDf& prefix, const std::vector<double>& goal, double spacing = 0.5)
+        MinSnapPath(const MatDf &prefix, const std::vector<double> &goal, double spacing = 0.5)
             : spacing_(spacing)
         {
             if (!(spacing > 0.0) || prefix.rows() != Dim || prefix.cols() < 1 || goal.size() != Dim)
@@ -320,14 +352,14 @@ namespace ps
             }
         }
 
-        void setEndpointVelocities(const Point& start_velocity, const Point& goal_velocity)
+        void setEndpointVelocities(const Point &start_velocity, const Point &goal_velocity)
         {
             start_velocity_ = start_velocity;
             goal_velocity_ = goal_velocity;
             solved_ = false;
         }
 
-        void setWaypointAcceleration(size_t knot_index, const Point& accel, double yaw = 0.0)
+        void setWaypointAcceleration(size_t knot_index, const Point &accel, double yaw = 0.0)
         {
             if (knot_index >= knots_.size())
                 throw std::out_of_range("Waypoint index out of range");
@@ -338,7 +370,7 @@ namespace ps
             solved_ = false;
         }
 
-        void setDurations(const std::vector<double>& durations)
+        void setDurations(const std::vector<double> &durations)
         {
             if (durations.size() != knots_.size() - 1)
                 throw std::invalid_argument("Duration count mismatch");
@@ -349,16 +381,23 @@ namespace ps
         bool solve()
         {
             const size_t n = knots_.size();
-            if (n < 2) return false;
+            if (n < 2)
+                return false;
             const size_t m = n - 1;
             const size_t total_dofs = 4 * Dim * n; // Layout per knot i: [p(Dim), v(Dim), a(Dim), j(Dim)]
 
-            struct BasisEntry { int row; int col; double value; };
+            struct BasisEntry
+            {
+                int row;
+                int col;
+                double value;
+            };
             d0_ = Eigen::VectorXd::Zero(total_dofs);
             std::vector<BasisEntry> basis; // Sparse columns of M
 
             size_t col = 0;
-            auto addUnitCol = [&](size_t row) {
+            auto addUnitCol = [&](size_t row)
+            {
                 basis.push_back({static_cast<int>(row), static_cast<int>(col++), 1.0});
             };
 
@@ -371,7 +410,7 @@ namespace ps
 
                 if (i == 0 || i == n - 1)
                 {
-                    const Point& v_end = (i == 0) ? start_velocity_ : goal_velocity_;
+                    const Point &v_end = (i == 0) ? start_velocity_ : goal_velocity_;
                     for (int dim = 0; dim < Dim; ++dim)
                     {
                         d0_[base + Dim * 1 + dim] = v_end[dim];
@@ -446,7 +485,7 @@ namespace ps
             if (col > 0)
             {
                 Eigen::MatrixXd M = Eigen::MatrixXd::Zero(total_dofs, col);
-                for (const auto& t : basis)
+                for (const auto &t : basis)
                     M(t.row, t.col) += t.value;
 
                 Eigen::MatrixXd R_pp = M.transpose() * H_full * M;
@@ -470,8 +509,8 @@ namespace ps
 
         double snapIntegral() const { return snap_integral_; }
         double jerkIntegral() const { return jerk_integral_; }
-        const std::vector<double>& durations() const { return durations_; }
-        const std::vector<Coeffs>& coeffs() const { return coeffs_; }
+        const std::vector<double> &durations() const { return durations_; }
+        const std::vector<Coeffs> &coeffs() const { return coeffs_; }
 
         Point evaluate(size_t seg, double u, int order = 0) const
         {
@@ -495,24 +534,34 @@ namespace ps
 
         // Sample with obstacle backoff (preserving exact C^3 continuity & fixed accelerations)
         // and optional continuous-time Bezier derivative scaling.
-        template<typename Feasible>
-        bool sample(Feasible feasible, MatDf& full, Eigen::Index& via,
-                    const MotionLimits* limits = nullptr, FlightTiming* timing = nullptr,
+        template <typename Feasible>
+        bool sample(Feasible feasible, MatDf &full, Eigen::Index &via,
+                    const MotionLimits *limits = nullptr, FlightTiming *timing = nullptr,
                     bool preserve_velocity = false)
         {
-            if (durations_.empty()) return false;
-            if (!solved_ && !solve()) return false;
+            // 1. Ensure segment durations exist and solve the fixed-time Minimum-Snap QP if needed.
+            if (durations_.empty())
+                return false;
+            if (!solved_ && !solve())
+                return false;
 
+            // 2. Obstacle-backoff loop: if the full QP curve hits an obstacle, progressively damp
+            //    free-knot derivatives toward 0 so the trajectory pulls closer to the straight polyline.
             for (double scale : {1.0, 0.5, 0.25, 0.125, 0.0})
             {
+                // When preserving knot velocities (e.g., during time refinement), only allow scale == 1.0.
                 if (preserve_velocity && scale != 1.0)
                     break;
 
+                // Convert the scaled QP solution into per-segment degree-7 polynomial coefficients
+                // and compute snap/jerk integrals (total and prefix up to via_).
                 std::vector<Coeffs> trial_coeffs;
                 double snap_int = 0.0, jerk_int = 0.0, pre_snap = 0.0, pre_dur = 0.0;
                 std::vector<Eigen::Vector3d> knot_vels;
                 buildCoeffs(scale, trial_coeffs, snap_int, jerk_int, pre_snap, pre_dur, knot_vels);
 
+                // Choose sampling count per segment from max(estimated arc length, chord) / spacing_,
+                // with a minimum of 32 steps per segment for accurate collision & derivative checks.
                 std::vector<int> step_counts(durations_.size());
                 Eigen::Index total_cols = 1;
                 for (size_t k = 0; k < durations_.size(); ++k)
@@ -520,10 +569,12 @@ namespace ps
                     const double vmax = segmentSpeedBound(trial_coeffs[k], durations_[k]);
                     const double chord = (knots_[k + 1] - knots_[k]).norm();
                     step_counts[k] = std::max(32, static_cast<int>(
-                        std::ceil(std::max(durations_[k] * vmax, chord) / spacing_)));
+                                                      std::ceil(std::max(durations_[k] * vmax, chord) / spacing_)));
                     total_cols += step_counts[k];
                 }
 
+                // Evaluate positions (0th derivative) along every segment into matrix `full`,
+                // and record the column index of the intermediate waypoint `via_`.
                 full.resize(Dim, total_cols);
                 via = 0;
                 Eigen::Index col_idx = 0;
@@ -541,15 +592,19 @@ namespace ps
                         via = col_idx - 1;
                 }
 
+                // Reject colliding curves and retry with a smaller `scale`.
                 if (!feasible(full))
                     continue;
 
+                // Commit the first collision-free polynomial coefficients and integrals.
                 coeffs_ = std::move(trial_coeffs);
                 snap_integral_ = snap_int;
                 jerk_integral_ = jerk_int;
                 prefix_snap_ = pre_snap;
                 prefix_duration_ = pre_dur;
 
+                // 3. For 3D flight with limits/timing requested: evaluate derivatives, compute
+                //    continuous-time upper bounds, and apply uniform time stretching if over limits.
                 if constexpr (Dim == 3)
                 {
                     if (limits && timing)
@@ -557,6 +612,7 @@ namespace ps
                         if (!(limits->speed > 0 && limits->acceleration > 0 && limits->jerk > 0))
                             throw std::invalid_argument("Motion limits must be positive");
                         MotionLimits bounds{};
+                        // Layout of timing->samples (10 x total_cols): [t, vx, vy, vz, ax, ay, az, jx, jy, jz].
                         timing->samples.resize(10, total_cols);
                         Eigen::Index s_col = 0;
                         double elapsed = 0.0;
@@ -565,6 +621,7 @@ namespace ps
                             const double T = durations_[k];
                             const int steps = step_counts[k];
                             const double dt = T / steps;
+                            // Analytic upper bound on snap norm in segment k, used to bound inter-sample peaks.
                             const double smax = segmentSnapBound(coeffs_[k], T);
                             double seg_v = 0.0, seg_a = 0.0, seg_j = 0.0;
                             for (int j = (k == 0 ? 0 : 1); j <= steps; ++j)
@@ -573,6 +630,7 @@ namespace ps
                                 const Point v = evalDeriv(coeffs_[k], u, T, 1);
                                 const Point a = evalDeriv(coeffs_[k], u, T, 2);
                                 const Point jk = evalDeriv(coeffs_[k], u, T, 3);
+                                // For segments after the first, also include the left endpoint (u = 0) in peak tracking.
                                 if (j == 1 && k > 0)
                                 {
                                     seg_v = std::max(seg_v, evalDeriv(coeffs_[k], 0.0, T, 1).norm());
@@ -584,6 +642,7 @@ namespace ps
                                 seg_j = std::max(seg_j, jk.norm());
                                 timing->samples.col(s_col++) << elapsed + u * T, v, a, jk;
                             }
+                            // Conservative inter-sample bounds: peak <= max_sampled + 0.5 * max_next_deriv * dt.
                             const double j_bound = seg_j + 0.5 * smax * dt;
                             const double a_bound = seg_a + 0.5 * j_bound * dt;
                             const double v_bound = seg_v + 0.5 * a_bound * dt;
@@ -593,15 +652,19 @@ namespace ps
                             elapsed += T;
                         }
 
+                        // 4. Minimum uniform time stretch factor >= 1.0 so v, a, j all satisfy limits:
+                        //    stretching time by f scales v by 1/f, a by 1/f^2, j by 1/f^3.
                         const double factor = std::max({1.0,
-                            bounds.speed / limits->speed,
-                            std::sqrt(bounds.acceleration / limits->acceleration),
-                            std::cbrt(bounds.jerk / limits->jerk)});
+                                                        bounds.speed / limits->speed,
+                                                        std::sqrt(bounds.acceleration / limits->acceleration),
+                                                        std::cbrt(bounds.jerk / limits->jerk)});
                         const double f2 = factor * factor;
                         const double f3 = f2 * factor;
                         const double f5 = f3 * f2;
                         const double f7 = f5 * f2;
 
+                        // Scale timestamps, derivatives, bounds, integrals, and segment durations consistently.
+                        // Integral of ||jerk||^2 dt scales by 1/f^5; integral of ||snap||^2 dt scales by 1/f^7.
                         timing->is_min_snap = true;
                         timing->stretch = factor;
                         timing->samples.row(0) *= factor;
@@ -618,33 +681,51 @@ namespace ps
                         for (size_t k = 0; k < durations_.size(); ++k)
                             timing->segment_times[k] = factor * durations_[k];
                         timing->knot_velocities = std::move(knot_vels);
-                        for (auto& v : timing->knot_velocities)
+                        for (auto &v : timing->knot_velocities)
                             v /= factor;
                     }
                 }
                 return true;
             }
+            // All backoff scales collided with obstacles.
             return false;
+        }
+
+        // Enable or disable pure-Eigen HOP time-optimal initial duration allocation.
+        void setHopTimeAllocation(bool enable, double gamma = 0.0)
+        {
+            use_hop_time_ = enable;
+            hop_gamma_ = gamma;
+            solved_ = false;
         }
 
         // Constrained solver that iterates durations until timing.stretch == 1 so prescribed
         // physical accelerations (roll/pitch/yaw attitudes) are never rotated by time scaling.
-        template<typename Feasible>
-        bool sampleConstrained(const Point& acceleration, Feasible feasible, MatDf& full,
-                               Eigen::Index& via, const MotionLimits& limits, FlightTiming& timing,
+        template <typename Feasible>
+        bool sampleConstrained(const Point &acceleration, Feasible feasible, MatDf &full,
+                               Eigen::Index &via, const MotionLimits &limits, FlightTiming &timing,
                                double yaw = 0.0)
         {
+            // 1. Reject immediately if candidate C's required acceleration already exceeds limits.
             if (acceleration.norm() > limits.acceleration)
                 return false;
+
+            // 2. Lock C's physical acceleration (and yaw) into the QP equality constraints,
+            //    and verify every previously fixed window waypoint is also within limits.
             setWaypointAcceleration(via_, acceleration, yaw);
             bool any_accel = false;
             for (size_t i = 0; i < knots_.size(); ++i)
             {
+                // Early reject: if any fixed waypoint acceleration exceeds limits, no duration scaling can fix it.
                 if (fix_accel_[i] && fixed_accel_[i].norm() > limits.acceleration)
                     return false;
+                // Track whether any waypoint requests a nonzero tilt (cannot use post-hoc uniform time scaling).
                 if (fix_accel_[i] && fixed_accel_[i].squaredNorm() > 0.0)
                     any_accel = true;
             }
+
+            // 3. Fast path: if all waypoints are level (all target accelerations are zero),
+            //    one solve + uniform time scaling inside sample() will keep all thrust directions vertical.
             if (!any_accel)
             {
                 initDefaultDurations(1.0);
@@ -652,6 +733,9 @@ namespace ps
                 return sample(feasible, full, via, &limits, &timing);
             }
 
+            // 4. Iterative re-solve loop: scale nominal segment durations by `stretch` and re-solve
+            //    the QP with physical accelerations held fixed until no post-hoc time scaling is
+            //    needed (timing.stretch == 1.0). The 1.02 factor adds a small safety margin.
             double stretch = 1.0;
             for (int attempt = 0; attempt < 14 && stretch <= 30.0; ++attempt)
             {
@@ -661,7 +745,42 @@ namespace ps
                     return false;
                 if (timing.stretch == 1.0)
                 {
+                    // Record the total stretch factor used to reach a dynamically feasible QP solution.
                     timing.stretch = stretch;
+                    // One-pass velocity-coupled HOP refinement: feed the solved continuous knot velocities
+                    // back into HOP to recompute segment durations; keep it only if feasible and better.
+                    if constexpr (Dim == 3)
+                    {
+                        if (use_hop_time_ && knots_.size() >= 3 &&
+                            timing.knot_velocities.size() == knots_.size())
+                        {
+                            const auto prev_durations = durations_;
+                            const auto refined_durations = hop_time::allocateDurations(
+                                knots_, fix_accel_, fixed_accel_, hop_gamma_, 4, stretch, 0.1,
+                                timing.knot_velocities);
+                            durations_ = refined_durations;
+                            solved_ = false;
+                            MatDf trial_full;
+                            Eigen::Index trial_via = 0;
+                            FlightTiming trial_timing;
+                            const double eval_gamma = hop_gamma_ > 0.0 ? hop_gamma_ : 100.0;
+                            if (sample(feasible, trial_full, trial_via, &limits, &trial_timing) &&
+                                trial_timing.stretch == 1.0 &&
+                                trial_timing.objective(eval_gamma) < timing.objective(eval_gamma))
+                            {
+                                trial_timing.stretch = stretch;
+                                full = std::move(trial_full);
+                                via = trial_via;
+                                timing = std::move(trial_timing);
+                            }
+                            else
+                            {
+                                durations_ = prev_durations;
+                                solved_ = false;
+                                solve();
+                            }
+                        }
+                    }
                     return true;
                 }
                 stretch *= timing.stretch * 1.02;
@@ -670,7 +789,7 @@ namespace ps
         }
 
         // Standalone convenience overload preserving backward compatibility.
-        bool sample(double spacing, const MotionLimits& limits, MatDf& positions, FlightTiming& timing)
+        bool sample(double spacing, const MotionLimits &limits, MatDf &positions, FlightTiming &timing)
         {
             spacing_ = spacing;
             Eigen::Index via = static_cast<Eigen::Index>(via_);
@@ -681,7 +800,8 @@ namespace ps
                 for (size_t k = 0; k < durations_.size(); ++k)
                     durations_[k] = base_durations[k] * stretch;
                 solved_ = false;
-                if (!sample([](MatDf&) { return true; }, positions, via, &limits, &timing))
+                if (!sample([](MatDf &)
+                            { return true; }, positions, via, &limits, &timing))
                     return false;
                 if (timing.stretch == 1.0)
                 {
@@ -694,9 +814,9 @@ namespace ps
         }
 
         // Log-duration direct search minimizing snap_integral + gamma * T.
-        template<typename Feasible, typename CheckFlight>
-        void refineTimes(double gamma, const MotionLimits& limits, Feasible feasible,
-                         CheckFlight check, MatDf& points, Eigen::Index& via, FlightTiming& best)
+        template <typename Feasible, typename CheckFlight>
+        void refineTimes(double gamma, const MotionLimits &limits, Feasible feasible,
+                         CheckFlight check, MatDf &points, Eigen::Index &via, FlightTiming &best)
         {
             const bool repaired = best.repaired;
             const double seed = best.objective(gamma);

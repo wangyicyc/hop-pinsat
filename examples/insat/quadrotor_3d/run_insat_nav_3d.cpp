@@ -1,7 +1,9 @@
 #include <planners/insat/opt/QuadrotorFlatness.hpp>
 #include <planners/insat/opt/MinSnapPath.hpp>
 #include <planners/insat/InsatPlanner.hpp>
+#include <planners/insat/PinsatPlanner.hpp>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <iostream>
 #include <iomanip>
@@ -372,9 +374,81 @@ namespace
             return length;
         }
 
-        // The example uses only the lookahead branch of InsatPlanner.
-        TrajType warmOptimize(const TrajType &, int) const override { throw std::logic_error("Use lookahead"); }
-        TrajType warmOptimize(const TrajType &, const TrajType &, int) const override { throw std::logic_error("Use lookahead"); }
+        bool use_min_snap_ = false;
+        bool use_hop_time_ = false;
+        double hop_gamma_ = 0.0;
+        MotionLimits pinsat_limits_{};
+        bool pinsat_configured_ = false;
+
+        void configurePinsat(bool use_min_snap, bool use_hop_time, double hop_gamma, const MotionLimits &limits)
+        {
+            use_min_snap_ = use_min_snap;
+            use_hop_time_ = use_hop_time;
+            hop_gamma_ = hop_gamma;
+            pinsat_limits_ = limits;
+            pinsat_configured_ = true;
+        }
+
+        // Thread-safe spline evaluation used by PinsatPlanner::expandEdge().
+        TrajType evalPinsatSpline(const MatDf &prefix, const MatDf &inc_traj) const
+        {
+            TrajType result;
+            if (inc_traj.cols() < 2)
+                return result;
+            std::vector<Point> knots;
+            std::vector<Point> accels;
+            std::vector<double> yaws;
+            if (prefix.cols() >= 2)
+            {
+                knots.push_back(prefix.col(0));
+                knots.push_back(inc_traj.col(0));
+                knots.push_back(inc_traj.rightCols(1));
+                accels.assign(3, Point::Zero());
+                yaws.assign(3, 0.0);
+            }
+            else
+            {
+                knots.push_back(inc_traj.col(0));
+                knots.push_back(inc_traj.rightCols(1));
+                accels.assign(2, Point::Zero());
+                yaws.assign(2, 0.0);
+            }
+            auto feasible = [this](MatDf &pts) { return isFeasible(pts, 0); };
+            MatDf full;
+            Eigen::Index via = 0;
+            FlightTiming timing;
+            bool ok = false;
+            if (use_min_snap_)
+            {
+                MinSnapPath<3> path(knots, accels, knots.size() - 1, 0.5, false, yaws, false);
+                path.setHopTimeAllocation(use_hop_time_, hop_gamma_);
+                ok = path.sampleConstrained(Point::Zero(), feasible, full, via,
+                                            pinsat_limits_, timing, 0.0);
+            }
+            else
+            {
+                QuinticPath<3> path(knots, accels, knots.size() - 1, 0.5, false, yaws, false);
+                ok = path.sampleConstrained(Point::Zero(), feasible, full, via,
+                                            pinsat_limits_, timing, 0.0);
+            }
+            if (ok && full.cols() > 2)
+                result.disc_traj_ = std::move(full);
+            return result;
+        }
+
+        TrajType warmOptimize(const TrajType &inc_traj, int) const override
+        {
+            if (!pinsat_configured_)
+                throw std::logic_error("Use lookahead");
+            MatDf empty;
+            return evalPinsatSpline(empty, inc_traj.disc_traj_);
+        }
+        TrajType warmOptimize(const TrajType &prefix, const TrajType &inc_traj, int) const override
+        {
+            if (!pinsat_configured_)
+                throw std::logic_error("Use lookahead");
+            return evalPinsatSpline(prefix.disc_traj_, inc_traj.disc_traj_);
+        }
         TrajType optimize(const TrajType &, const StateVarsType &, const StateVarsType &, int) override
         {
             throw std::logic_error("Use lookahead");
@@ -408,6 +482,9 @@ int main(int argc, char **argv)
     bool use_min_snap = false;
     bool repair = false;
     bool optimize_times = false;
+    bool hop_time = false;
+    bool use_pinsat = false;
+    int num_threads = 4;
     double gamma = 0;
     std::string mode;
 
@@ -420,6 +497,19 @@ int main(int argc, char **argv)
             repair = true;
         else if (arg == "--optimize-times")
             optimize_times = true;
+        else if (arg == "--hop-time")
+            hop_time = true;
+        else if (arg == "--pinsat")
+            use_pinsat = true;
+        else if (arg == "--threads")
+        {
+            if (i + 1 >= argc)
+            {
+                std::cerr << "Expected positive integer thread count.\n";
+                return 1;
+            }
+            num_threads = std::max(1, std::atoi(argv[++i]));
+        }
         else if (arg == "--gamma")
         {
             if (i + 1 >= argc)
@@ -498,7 +588,7 @@ int main(int argc, char **argv)
     // Module 4: Configure the planner and any scenario-specific flight checker.
     const double spacing = cluttered || oblique ? 0.02 : (window ? 0.01 : 0.5);
     const double timeout_sec = optimize_times ? (cluttered ? 30.0 : 15.0) : (cluttered ? 15.0 : 5.0);
-    InsatPlanner planner({{"heuristic_weight", cluttered ? 3.0 : 2.0}, {"timeout", timeout_sec}, {"quintic", !use_min_snap}, {"min_snap", use_min_snap}, {"repair_prefix", repair}, {"time_weight", effective_gamma}, {"optimize_times", optimize_times}, {"parallel_windows", multiple}, {"multi_attitude", course || cluttered}, {"shortcut_ancestors", cluttered}, {"flight_spacing", spacing}});
+    InsatPlanner planner({{"heuristic_weight", cluttered ? 3.0 : 2.0}, {"timeout", timeout_sec}, {"quintic", !use_min_snap}, {"min_snap", use_min_snap}, {"repair_prefix", repair}, {"time_weight", effective_gamma}, {"optimize_times", optimize_times}, {"hop_time", hop_time}, {"parallel_windows", multiple}, {"multi_attitude", course || cluttered}, {"shortcut_ancestors", cluttered}, {"flight_spacing", spacing}});
     if (has_window)
     {
         // Compare a level traversal against the narrow opening.
@@ -609,6 +699,89 @@ int main(int argc, char **argv)
     }
     planner.SetStartState(initial);
     planner.SetLookaheadGoal(target);
+
+    if (use_pinsat)
+    {
+        std::vector<ActionPtrType> pinsat_actions;
+        pinsat_actions.reserve(actions.size());
+        for (auto &a : actions)
+        {
+            auto *fa = dynamic_cast<FlightAction *>(a.get());
+            if (fa)
+                fa->configurePinsat(use_min_snap, hop_time, effective_gamma, limits);
+            pinsat_actions.push_back(a);
+        }
+        PinsatPlanner pinsat({{"heuristic_weight", cluttered ? 3.0 : 2.0},
+                              {"timeout", timeout_sec},
+                              {"num_threads", num_threads},
+                              {"smart_opt", false},
+                              {"adaptive_opt", false},
+                              {"flight_mode", true},
+                              {"min_snap", use_min_snap},
+                              {"hop_time", hop_time},
+                              {"shortcut_ancestors", cluttered},
+                              {"flight_spacing", spacing},
+                              {"time_weight", effective_gamma}});
+        pinsat.SetFlightLimits(limits);
+        if (window)
+            pinsat.SetFlightChecker(clearWindows);
+        pinsat.SetLookaheadGoal(target);
+        pinsat.SetActions(pinsat_actions);
+        pinsat.SetStateMapKeyGenerator([angle_step, oblique, scenario_start, oblique_normal, oblique_yaw](
+                                           const StateVarsType &s)
+                                       {
+            if (oblique)
+            {
+                const size_t xi = size_t(std::lround((position(s) - scenario_start).dot(oblique_normal) / 10.0) + 2);
+                const size_t ri = size_t(1 + std::lround(s[3] / angle_step));
+                const size_t pi = size_t(1 + std::lround(s[4] / angle_step));
+                const size_t yi = size_t(1 + std::lround(s[5] / oblique_yaw));
+                return ((xi * 3 + ri) * 3 + pi) * 3 + yi;
+            }
+            size_t key = (size_t(std::lround(s[0]) + 16) << 14) |
+                         (size_t(std::lround(s[1]) + 16) << 7) |
+                         size_t(std::lround(s[2]));
+            for (size_t i = 3; i < s.size(); ++i)
+                key = 3 * key + size_t(1 + std::lround(s[i] / angle_step));
+            return key; });
+        pinsat.SetEdgeKeyGenerator([](const EdgePtrType &edge)
+                                   { return edge->edge_id_; });
+        pinsat.SetHeuristicGenerator([goal, effective_gamma, limits](const StateVarsType &s)
+                                     {
+            const double distance = (goal - position(s)).norm();
+            return effective_gamma > 0 ? effective_gamma * distance / limits.speed : distance; });
+        pinsat.SetStartState(initial);
+        pinsat.SetGoalChecker([goal](const StateVarsType &s)
+                              { return (position(s) - goal).norm() < 0.5; });
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!pinsat.Plan())
+        {
+            std::cerr << "PINSAT: No feasible trajectory found\n";
+            return 1;
+        }
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+        auto p_traj = pinsat.getSolutionTraj();
+        const auto p_stats = pinsat.GetStats();
+        const auto &p_timing = pinsat.GetFlightTiming();
+        const double p_len = std::dynamic_pointer_cast<FlightAction>(actions.front())->getCost(p_traj, 0);
+        const double p_dur = p_timing.samples.cols() > 0 ? p_timing.samples(0, p_timing.samples.cols() - 1) : 0.0;
+        const double p_obj = effective_gamma > 0 ? p_timing.objective(effective_gamma) : 0.0;
+        std::cout << "PINSAT (" << num_threads << " threads, "
+                  << (use_min_snap ? "MinSnap" : "Quintic")
+                  << (hop_time ? ", HOP" : ", BASE")
+                  << ") | time = " << ms << " ms"
+                  << " | expansions = " << p_stats.num_state_expansions_
+                  << " | evaluated = " << p_stats.num_evaluated_edges_
+                  << " | length = " << p_len
+                  << " | T = " << p_dur
+                  << " | J = " << p_obj
+                  << " | scale = " << p_timing.stretch
+                  << " | cols = " << p_traj.disc_traj_.cols()
+                  << "\n";
+        return 0;
+    }
 
     // Module 7: Run INSAT and validate the returned geometric and timed trajectory.
     if (!planner.Plan())
