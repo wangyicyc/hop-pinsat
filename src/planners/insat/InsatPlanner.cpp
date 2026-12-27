@@ -301,8 +301,7 @@ namespace ps
     auto solveWith = [&](auto path_tag) {
         using Path3 = typename decltype(path_tag)::type;
         Path3 joint(positions, accelerations, candidate, resolution, true, yaws, true);
-        if constexpr (std::is_same_v<Path3, MinSnapPath<3>>)
-            joint.setHopTimeAllocation(use_hop, gamma);
+        joint.setHopTimeAllocation(use_hop, gamma);
 
         Eigen::Index via = 0;
         FlightTiming timing;
@@ -347,8 +346,7 @@ namespace ps
         accelerations.resize(candidate + 1);
         yaws.resize(candidate + 1);
         Path3 partial(positions, accelerations, candidate, resolution, true, yaws, true);
-        if constexpr (std::is_same_v<Path3, MinSnapPath<3>>)
-            partial.setHopTimeAllocation(use_hop, gamma);
+        partial.setHopTimeAllocation(use_hop, gamma);
         MatDf pre_pts;
         FlightTiming pre_timing;
         if (partial.sampleConstrained(acceleration, feasible, pre_pts, via,
@@ -602,8 +600,7 @@ TrajType InsatPlanner::generateLookaheadPrefix(InsatStatePtrType state, InsatSta
                     const bool parallel_cruise = true;
                     Path3 joint(positions, accelerations, candidate, resolution,
                                 constrain_normal, yaws, parallel_cruise);
-                    if constexpr (std::is_same_v<Path3, MinSnapPath<3>>)
-                        joint.setHopTimeAllocation(planner_params_["hop_time"] > 0.0, gamma);
+                    joint.setHopTimeAllocation(planner_params_["hop_time"] > 0.0, gamma);
                     const auto savePrefix = [&]()
                     {
                         if (timing.segment_times.size() >= candidate)
@@ -675,8 +672,7 @@ TrajType InsatPlanner::generateLookaheadPrefix(InsatStatePtrType state, InsatSta
                         yaws.resize(candidate + 1);
                         Path3 partial(positions, accelerations, candidate, resolution,
                                       constrain_normal, yaws, parallel_cruise);
-                        if constexpr (std::is_same_v<Path3, MinSnapPath<3>>)
-                            partial.setHopTimeAllocation(planner_params_["hop_time"] > 0.0, gamma);
+                        partial.setHopTimeAllocation(planner_params_["hop_time"] > 0.0, gamma);
                         FlightTiming partial_timing;
                         if (!partial.sampleConstrained(acceleration, feasible, prefix.disc_traj_, via,
                                                        flight_limits_.value(), partial_timing, next_yaw) ||

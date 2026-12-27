@@ -428,6 +428,7 @@ namespace
             else
             {
                 QuinticPath<3> path(knots, accels, knots.size() - 1, 0.5, false, yaws, false);
+                path.setHopTimeAllocation(use_hop_time_, hop_gamma_);
                 ok = path.sampleConstrained(Point::Zero(), feasible, full, via,
                                             pinsat_limits_, timing, 0.0);
             }

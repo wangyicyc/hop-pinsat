@@ -1,6 +1,7 @@
 #pragma once
 
 #include <common/EigenTypes.h>
+#include <planners/insat/opt/HopTimeAllocator.hpp>
 #include <vector>
 #include <array>
 #include <stdexcept>
@@ -57,6 +58,8 @@ namespace ps
         double spacing_;
         bool parallel_windows_ = false;
         bool constrain_normal_velocity_ = false;
+        bool use_hop_time_ = false;
+        double hop_gamma_ = 0.0;
         std::vector<double> yaws_;
         Point start_velocity_ = Point::Zero();
         Point goal_velocity_ = Point::Zero();
@@ -200,6 +203,16 @@ namespace ps
             velocities_.assign(n, Point::Zero());
             if (n < 2)
                 return;
+            std::vector<double> hop_times;
+            if constexpr (Dim == 3)
+            {
+                if (times.empty() && use_hop_time_)
+                {
+                    std::vector<bool> fix_accel(n, true);
+                    hop_times = hop_time::allocateDurations(
+                        knots_, fix_accel, accelerations_, hop_gamma_, 3, stretch, 0.1);
+                }
+            }
             std::vector<double> diagonal(n), off(n);
             // Integrating the quintic Hermite basis gives the tridiagonal
             // velocity system with diagonal 192/T^3 and coupling 168/T^3.
@@ -210,9 +223,11 @@ namespace ps
                 // nominal speed before enforcing the common derivative limits.
                 const bool cruise = parallel_windows_ && i > 0 && i + 2 < n &&
                     (accelerations_[i].squaredNorm() > 0.0 || accelerations_[i + 1].squaredNorm() > 0.0);
-                const double duration = times.empty()
-                    ? stretch * std::max(0.1, delta.norm() / (cruise ? 50.0 : 25.0))
-                    : times[i];
+                const double duration = !times.empty()
+                    ? times[i]
+                    : (!hop_times.empty()
+                           ? hop_times[i]
+                           : stretch * std::max(0.1, delta.norm() / (cruise ? 50.0 : 25.0)));
                 durations_.push_back(duration);
                 const double weight = 1.0 / std::pow(duration, 3);
                 diagonal[i] += 192 * weight;
@@ -323,6 +338,13 @@ namespace ps
 
         // Uniform time scaling would rotate the thrust vector at C. Re-solve
         // with physical accelerations fixed until no further scaling is needed.
+        // Enable or disable pure-Eigen HOP time-optimal initial duration allocation (order=3, min-jerk).
+        void setHopTimeAllocation(bool enable, double gamma = 0.0)
+        {
+            use_hop_time_ = enable;
+            hop_gamma_ = gamma;
+        }
+
         template<typename Feasible>
         bool sampleConstrained(const Point& acceleration, Feasible feasible, MatDf& full,
                                Eigen::Index& via, const MotionLimits& limits, FlightTiming& timing,
