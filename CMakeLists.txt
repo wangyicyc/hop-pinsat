@@ -11,9 +11,6 @@ set(fmt_DIR /home/shield/mambaforge/lib/cmake/fmt)
 set(spdlog_DIR /usr/lib/x86_64-linux-gnu/cmake/spdlog)
 
 find_package(Eigen3 REQUIRED)
-add_executable(quintic_3d examples/insat/opt/Quintic3d.cpp)
-target_include_directories(quintic_3d PRIVATE include)
-target_link_libraries(quintic_3d PRIVATE Eigen3::Eigen)
 
 add_executable(run_insat_nav_3d
     examples/insat/quadrotor_3d/run_insat_nav_3d.cpp

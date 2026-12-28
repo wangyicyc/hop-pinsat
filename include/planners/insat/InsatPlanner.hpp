@@ -3,7 +3,7 @@
 
 #include <future>
 #include <optional>
-#include <planners/insat/opt/QuinticPath.hpp>
+#include <planners/insat/opt/MinSnapPath.hpp>
 #include <utility>
 #include "planners/Planner.hpp"
 #include <common/insat/InsatState.hpp>

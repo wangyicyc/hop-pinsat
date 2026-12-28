@@ -361,12 +361,8 @@ namespace ps
         }
     };
 
-    struct QTag { using type = QuinticPath<3>; };
     struct MTag { using type = MinSnapPath<3>; };
-    if (use_min_snap)
-        solveWith(MTag{});
-    else
-        solveWith(QTag{});
+    solveWith(MTag{});
     return out;
 }
 
@@ -620,26 +616,11 @@ TrajType InsatPlanner::generateLookaheadPrefix(InsatStatePtrType state, InsatSta
                                                    action->optimize(next, lookahead_goal_).disc_traj_.cols() == 0;
                     if (!skip_blocked_tail)
                     {
-                        // Warm-start repair (Quintic + --repair): reuse parent polynomial prefix verbatim.
-                        if constexpr (std::is_same_v<Path3, QuinticPath<3>>)
-                        {
-                            if (parent_edge && planner_params_["repair_prefix"])
-                            {
-                                const auto parent = parent_edge->GetTraj();
-                                sampled_full = joint.repair(parent.prefix_times, parent.prefix_velocities,
-                                                            *flight_limits_, feasible, full.disc_traj_, via, timing) &&
-                                               full.disc_traj_.cols() >= parent.disc_traj_.cols() && full.disc_traj_.leftCols(parent.disc_traj_.cols()).isApprox(parent.disc_traj_);
-                                complete = sampled_full && (!flight_checker_ || flight_checker_(full.disc_traj_, timing));
-                            }
-                        }
-                        // Cold solve (or fallback if repair failed): lock C's acceleration and scale durations.
-                        if (!complete)
-                        {
-                            timing.repaired = false;
-                            sampled_full = joint.sampleConstrained(acceleration, feasible, full.disc_traj_, via,
-                                                                   flight_limits_.value(), timing, next_yaw);
-                            complete = sampled_full && (!flight_checker_ || flight_checker_(full.disc_traj_, timing));
-                        }
+                        // Cold solve: lock C's acceleration and scale durations (or use HOP).
+                        timing.repaired = false;
+                        sampled_full = joint.sampleConstrained(acceleration, feasible, full.disc_traj_, via,
+                                                               flight_limits_.value(), timing, next_yaw);
+                        complete = sampled_full && (!flight_checker_ || flight_checker_(full.disc_traj_, timing));
                     }
 
                     // 2A-vi: If the full trajectory failed, still try to salvage a valid prefix S -> ... -> C
@@ -693,35 +674,21 @@ TrajType InsatPlanner::generateLookaheadPrefix(InsatStatePtrType state, InsatSta
                     return true;
                 };
 
-                // Dispatch to the selected polynomial backend (MinSnap degree-7 C^3 or Quintic degree-5).
-                struct QuinticTag
-                {
-                    using type = QuinticPath<3>;
-                };
+                // Dispatch to the Minimum-Snap (degree-7, C^3 continuous) backend.
                 struct MinSnapTag
                 {
                     using type = MinSnapPath<3>;
                 };
-                const bool full_ready = use_min_snap ? solveAttitude(MinSnapTag{}) : solveAttitude(QuinticTag{});
+                const bool full_ready = solveAttitude(MinSnapTag{});
                 if (!full_ready)
                     return prefix;
             }
             // --- Branch 2B: Position-only 2D/3D search (no roll/pitch/yaw in state) ---
             else
             {
-                bool valid = false;
-                if (use_min_snap)
-                {
-                    valid = next.size() == 3
-                                ? MinSnapPath<3>(prefix.disc_traj_, lookahead_goal_).sample(feasible, full.disc_traj_, via, flight_limits_ ? &*flight_limits_ : nullptr, &timing)
-                                : MinSnapPath<2>(prefix.disc_traj_, lookahead_goal_).sample(feasible, full.disc_traj_, via);
-                }
-                else
-                {
-                    valid = next.size() == 3
-                                ? QuinticPath<3>(prefix.disc_traj_, lookahead_goal_).sample(feasible, full.disc_traj_, via, flight_limits_ ? &*flight_limits_ : nullptr, &timing)
-                                : QuinticPath<2>(prefix.disc_traj_, lookahead_goal_).sample(feasible, full.disc_traj_, via);
-                }
+                const bool valid = next.size() == 3
+                                       ? MinSnapPath<3>(prefix.disc_traj_, lookahead_goal_).sample(feasible, full.disc_traj_, via, flight_limits_ ? &*flight_limits_ : nullptr, &timing)
+                                       : MinSnapPath<2>(prefix.disc_traj_, lookahead_goal_).sample(feasible, full.disc_traj_, via);
                 if (!valid)
                     return prefix;
             }

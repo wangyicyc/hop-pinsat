@@ -1,7 +1,7 @@
 #pragma once
 
+#include <common/EigenTypes.h>
 #include <planners/insat/opt/HopTimeAllocator.hpp>
-#include <planners/insat/opt/QuinticPath.hpp>
 #include <Eigen/Cholesky>
 #include <Eigen/Dense>
 #include <algorithm>
@@ -13,6 +13,37 @@
 
 namespace ps
 {
+    struct MotionLimits
+    {
+        double speed;
+        double acceleration;
+        double jerk;
+    };
+
+    struct FlightTiming
+    {
+        // Columns correspond to trajectory samples. Rows are t, v_xyz, a_xyz, j_xyz.
+        Eigen::Matrix<double, 10, Eigen::Dynamic> samples;
+        MotionLimits bounds{};
+        std::vector<double> segment_times;
+        std::vector<Eigen::Vector3d> knot_velocities;
+        bool repaired = false;
+        double seed_objective = 0;
+        double stretch = 1;
+        double jerk_integral = 0;
+        double snap_integral = 0;
+        double max_c3_gap = 0;
+        bool is_min_snap = true;
+        double prefix_integral = 0;
+        double prefix_duration = 0;
+
+        // Full S -> C -> G trajectory objective J = int ||snap(t)||^2 dt + gamma * T.
+        double objective(double gamma) const
+        {
+            return snap_integral + gamma * samples(0, samples.cols() - 1);
+        }
+    };
+
     // Closed-form equality-constrained Minimum-Snap QP (degree 7, C^3 continuous).
     // Minimizes sum_k \int_0^{T_k} ||p_k^{(4)}(t)||^2 dt over fixed waypoint positions
     // and optional prescribed waypoint accelerations/heading-aligned crossing velocities,

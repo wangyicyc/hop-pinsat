@@ -1,6 +1,6 @@
 #pragma once
 
-#include <planners/insat/opt/QuinticPath.hpp>
+#include <planners/insat/opt/MinSnapPath.hpp>
 
 namespace ps
 {

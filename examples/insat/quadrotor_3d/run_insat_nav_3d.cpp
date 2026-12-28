@@ -418,20 +418,10 @@ namespace
             Eigen::Index via = 0;
             FlightTiming timing;
             bool ok = false;
-            if (use_min_snap_)
-            {
-                MinSnapPath<3> path(knots, accels, knots.size() - 1, 0.5, false, yaws, false);
-                path.setHopTimeAllocation(use_hop_time_, hop_gamma_);
-                ok = path.sampleConstrained(Point::Zero(), feasible, full, via,
-                                            pinsat_limits_, timing, 0.0);
-            }
-            else
-            {
-                QuinticPath<3> path(knots, accels, knots.size() - 1, 0.5, false, yaws, false);
-                path.setHopTimeAllocation(use_hop_time_, hop_gamma_);
-                ok = path.sampleConstrained(Point::Zero(), feasible, full, via,
-                                            pinsat_limits_, timing, 0.0);
-            }
+            MinSnapPath<3> path(knots, accels, knots.size() - 1, 0.5, false, yaws, false);
+            path.setHopTimeAllocation(use_hop_time_, hop_gamma_);
+            ok = path.sampleConstrained(Point::Zero(), feasible, full, via,
+                                        pinsat_limits_, timing, 0.0);
             if (ok && full.cols() > 2)
                 result.disc_traj_ = std::move(full);
             return result;
@@ -480,7 +470,7 @@ int main(int argc, char **argv)
      */
 
     // Module 1: Parse command-line options.
-    bool use_min_snap = false;
+    bool use_min_snap = true;
     bool repair = false;
     bool optimize_times = false;
     bool hop_time = false;
