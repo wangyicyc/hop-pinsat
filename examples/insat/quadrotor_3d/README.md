@@ -1,50 +1,60 @@
-# Quadrotor 3D INSAT Example
+# Quadrotor 3D INSAT / PINSAT + HOP Example
 
-Standalone (no Drake/SBPL/MuJoCo required) single-threaded INSAT quadrotor implementation matching the structure of `examples/insat/robot_nav_2d/`.
+Standalone (no Drake/SBPL/MuJoCo/AL/DDP required) 3D quadrotor implementation built on **Minimum-Snap (degree 7, $C^3$-continuous)**, pure-Eigen **HOP time allocation**, and both single-threaded **INSAT** and multithreaded **PINSAT**.
 
 ## Key Files
-- `examples/insat/quadrotor_3d/run_insat_nav_3d.cpp`: 3D/5D/6D quadrotor planning scenarios and flatness/clearance verification.
-- `examples/insat/opt/Quintic3d.cpp`: Minimal 3D quintic trajectory check.
-- `include/planners/insat/opt/QuinticPath.hpp`: Degree-5 minimum-jerk solver with Bezier time scaling, multi-waypoint attitude constraints, endpoint velocities, and log-duration refinement.
-- `include/planners/insat/opt/MinSnapPath.hpp`: Closed-form degree-7 ($C^3$-continuous) Minimum-Snap QP solver using `Eigen::LDLT`.
+- `examples/insat/quadrotor_3d/run_insat_nav_3d.cpp`: 3D/5D/6D quadrotor scenarios, CLI runner (`INSAT` / `PINSAT`), and flatness/clearance verification.
+- `include/planners/insat/opt/MinSnapPath.hpp`: Closed-form degree-7 ($C^3$-continuous) Minimum-Snap QP solver (`Eigen::LDLT`), `MotionLimits`, `FlightTiming`, obstacle backoff, and paper-style prefix warm-start (`sampleWithPrefixWarmStart`).
+- `include/planners/insat/opt/HopTimeAllocator.hpp`: Pure-Eigen HOP horizon selector (cached `Matrix4d` propagator table, tangent cruise prior, velocity-coupled error propagation $e_0(t) = x_0 - A^{-t} x_f$).
 - `include/planners/insat/opt/QuadrotorFlatness.hpp`: ZYX differential flatness mapping with arbitrary `yaw` and `yaw_rate`.
-- `include/planners/insat/InsatPlanner.hpp` / `src/planners/insat/InsatPlanner.cpp`: Lookahead $S \to C \to G$ search, OPEN-list competition, ancestor shortcutting (`shortcut_ancestors`), and prefix repair (`repair_prefix`).
+- `include/planners/insat/InsatPlanner.hpp` / `src/planners/insat/InsatPlanner.cpp`: Lookahead $S \to C \to G$ search, OPEN-list competition, ancestor shortcutting (`shortcut_ancestors`), and thread-safe `evaluatePinsatBranch()`.
+- `include/planners/insat/PinsatPlanner.hpp` / `src/planners/insat/PinsatPlanner.cpp`: Multithreaded parallel edge expansion using prefix warm-start `(prefix_times, prefix_velocities)`.
 - `scripts/viz_quadrotor_3d.py`: 3D trajectory and control plotting script.
 
-## Build
+## Build (Standalone, Eigen3 + pthread only)
 ```bash
-cmake -S . -B build-2d -DINSAT_2D_ONLY=ON
-cmake --build build-2d -j4
+cmake -S . -B build-2d -DINSAT_2D_ONLY=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build-2d --target run_insat_nav_3d run_insat_nav_2d -j4
 ```
+
+## Scenarios & Flags
+
+### Scenarios (pick one)
+- (default) — 3D wall avoidance
+- `--timed` / `--flatness` / `--attitude` / `--yaw` — Timed flatness, attitude, and yaw modes
+- `--window` — Single narrow window (requires tilted traversal)
+- `--windows` — Multiple aligned windows
+- `--course` — Multi-window misaligned course (requires attitude changes)
+- `--oblique` — Rotated wall / oblique window (`yaw_w = 30 deg`)
+- `--cluttered` — Cluttered 3D corridor with boxes + narrow window
+
+### Planner & Time Allocation Flags
+- `--pinsat --threads N` — Use multithreaded **PINSAT** (`N` worker threads, default `4`); omit for single-threaded **INSAT**
+- `--hop-time` — Use pure-Eigen **HOP** time allocation (replaces the `dist / (cruise ? 50 : 25)` baseline heuristic)
+- `--gamma <w>` — Positive time penalty weight in `J = snap_integral + gamma * T`
+- `--optimize-times` — Optional post-hoc log-duration direct search (requires `--gamma`)
+
+> `--min-snap` is the only backend (kept as a harmless compatibility flag).
 
 ## Run Examples
 ```bash
-# Default wall traversal, flatness, attitude, and yaw modes
-./build-2d/run_insat_nav_3d
-./build-2d/run_insat_nav_3d --timed
-./build-2d/run_insat_nav_3d --flatness
-./build-2d/run_insat_nav_3d --attitude
-./build-2d/run_insat_nav_3d --yaw
+# Single-threaded INSAT (Baseline vs HOP)
+./build-2d/run_insat_nav_3d --course --gamma 100
+./build-2d/run_insat_nav_3d --course --gamma 100 --hop-time
 
-# Narrow window scenarios (Quintic or Minimum-Snap C^3)
-./build-2d/run_insat_nav_3d --window
-./build-2d/run_insat_nav_3d --window --min-snap
-./build-2d/run_insat_nav_3d --windows
-./build-2d/run_insat_nav_3d --windows --repair
-./build-2d/run_insat_nav_3d --windows --gamma 10 --optimize-times
-./build-2d/run_insat_nav_3d --course
-./build-2d/run_insat_nav_3d --course --gamma 10 --optimize-times
-./build-2d/run_insat_nav_3d --oblique
-./build-2d/run_insat_nav_3d --oblique --min-snap
-
-# Multi-obstacle 3D cluttered corridor + narrow window
-./build-2d/run_insat_nav_3d --cluttered
-./build-2d/run_insat_nav_3d --cluttered --min-snap
-./build-2d/run_insat_nav_3d --cluttered --min-snap --gamma 100 --optimize-times
+# Multithreaded PINSAT (8 threads) + Baseline vs HOP (recommended)
+./build-2d/run_insat_nav_3d --course --gamma 100 --pinsat --threads 8
+./build-2d/run_insat_nav_3d --window --gamma 100 --pinsat --threads 8 --hop-time
+./build-2d/run_insat_nav_3d --oblique --gamma 1000 --pinsat --threads 8 --hop-time
+./build-2d/run_insat_nav_3d --course --gamma 10 --pinsat --threads 8 --hop-time
+./build-2d/run_insat_nav_3d --course --gamma 100 --pinsat --threads 8 --hop-time
+./build-2d/run_insat_nav_3d --cluttered --gamma 100 --pinsat --threads 8 --hop-time
+./build-2d/run_insat_nav_3d --cluttered --gamma 1000 --pinsat --threads 8 --hop-time
 ```
 
 ## Visualization
 ```bash
-python3 -s scripts/viz_quadrotor_3d.py -o build-2d/plots/cluttered_min_snap.png -- --cluttered --min-snap
+python3 -s scripts/viz_quadrotor_3d.py -o build-2d/plots/cluttered_min_snap.png -- --cluttered
+python3 -s scripts/viz_quadrotor_3d.py -o build-2d/plots/course_hop.png -- --course --gamma 100 --hop-time
 ```
 (Use `-s` if user-site matplotlib conflicts with system `Axes3D`.)

@@ -390,6 +390,8 @@ void PinsatPlanner::expandEdge(InsatEdgePtrType insat_edge_ptr, int thread_id)
             auto ancestors = insat_edge_ptr->lowD_parent_state_ptr_->GetAncestors();
             const bool flight_mode = planner_params_.count("flight_mode") && planner_params_["flight_mode"] > 0.0;
             std::vector<StateVarsType> flight_chain;
+            std::vector<double> parent_prefix_times;
+            std::vector<Eigen::Vector3d> parent_prefix_velocities;
             PinsatBranchResult flight_res;
             if (flight_mode)
             {
@@ -398,13 +400,21 @@ void PinsatPlanner::expandEdge(InsatEdgePtrType insat_edge_ptr, int thread_id)
                 for (auto* node : rev_anc)
                     flight_chain.push_back(node->GetStateVars());
                 flight_chain.push_back(successor_state_ptr->GetStateVars());
+                // Copy parent's cached prefix timing/velocities under lock for paper-style warm-start.
+                if (auto parent_in = insat_edge_ptr->lowD_parent_state_ptr_->GetIncomingInsatEdgePtr())
+                {
+                    const auto p_traj = parent_in->GetTraj();
+                    parent_prefix_times = p_traj.prefix_times;
+                    parent_prefix_velocities = p_traj.prefix_velocities;
+                }
             }
 
             lock_.unlock();
 
             if (flight_mode)
             {
-                flight_res = evaluatePinsatBranch(flight_chain, action_ptr, thread_id);
+                flight_res = evaluatePinsatBranch(flight_chain, action_ptr, thread_id,
+                                                  parent_prefix_times, parent_prefix_velocities);
                 if (flight_res.prefix_valid)
                 {
                     traj = flight_res.prefix_traj;

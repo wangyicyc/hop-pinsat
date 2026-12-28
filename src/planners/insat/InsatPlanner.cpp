@@ -218,7 +218,9 @@ namespace ps
     InsatPlanner::PinsatBranchResult InsatPlanner::evaluatePinsatBranch(
     const std::vector<StateVarsType>& chain,
     const InsatActionPtrType& action,
-    int thread_id) const
+    int thread_id,
+    const std::vector<double>& parent_prefix_times,
+    const std::vector<Eigen::Vector3d>& parent_prefix_velocities) const
 {
     PinsatBranchResult out;
     if (chain.size() < 2 || lookahead_goal_.empty() || !flight_limits_.has_value())
@@ -306,15 +308,37 @@ namespace ps
         Eigen::Index via = 0;
         FlightTiming timing;
         MatDf full_pts;
-        bool sampled_full = joint.sampleConstrained(acceleration, feasible, full_pts, via,
-                                                    flight_limits_.value(), timing, next_yaw);
-        bool complete = sampled_full && (!flight_checker_ || flight_checker_(full_pts, timing));
+        bool sampled_full = false;
+        bool complete = false;
+        // Paper-style prefix reuse: try warm-starting from the parent's cached prefix
+        // (prefix_times, prefix_velocities), only allocating new tail durations via HOP.
+        if (!do_shortcut && !parent_prefix_times.empty() && parent_prefix_times.size() < positions.size())
+        {
+            sampled_full = joint.sampleWithPrefixWarmStart(
+                parent_prefix_times, parent_prefix_velocities, acceleration, feasible,
+                full_pts, via, flight_limits_.value(), timing, next_yaw);
+            complete = sampled_full && (!flight_checker_ || flight_checker_(full_pts, timing));
+        }
+        // Fallback to cold full-chain solve if warm-start failed or was unavailable.
+        if (!complete)
+        {
+            timing.repaired = false;
+            sampled_full = joint.sampleConstrained(acceleration, feasible, full_pts, via,
+                                                   flight_limits_.value(), timing, next_yaw);
+            complete = sampled_full && (!flight_checker_ || flight_checker_(full_pts, timing));
+        }
         if (complete)
         {
             out.complete = true;
             out.prefix_valid = true;
             out.full_traj.disc_traj_ = full_pts;
             out.prefix_traj.disc_traj_ = full_pts.leftCols(via + 1);
+            if (timing.segment_times.size() >= candidate)
+                out.prefix_traj.prefix_times.assign(timing.segment_times.begin(),
+                                                    timing.segment_times.begin() + candidate);
+            if (timing.knot_velocities.size() >= candidate + 1)
+                out.prefix_traj.prefix_velocities.assign(timing.knot_velocities.begin(),
+                                                         timing.knot_velocities.begin() + candidate + 1);
             out.full_timing = std::move(timing);
             out.full_cost = gamma > 0.0 ? out.full_timing.objective(gamma) : action->getCost(out.full_traj, thread_id);
             out.prefix_cost = gamma > 0.0
@@ -334,6 +358,12 @@ namespace ps
             {
                 out.prefix_valid = true;
                 out.prefix_traj.disc_traj_ = std::move(pre_pts);
+                if (pre_timing.segment_times.size() >= candidate)
+                    out.prefix_traj.prefix_times.assign(pre_timing.segment_times.begin(),
+                                                        pre_timing.segment_times.begin() + candidate);
+                if (pre_timing.knot_velocities.size() >= candidate + 1)
+                    out.prefix_traj.prefix_velocities.assign(pre_timing.knot_velocities.begin(),
+                                                             pre_timing.knot_velocities.begin() + candidate + 1);
                 out.prefix_cost = gamma > 0.0
                                       ? pre_timing.prefix_integral + gamma * pre_timing.prefix_duration
                                       : action->getCost(out.prefix_traj, thread_id);
@@ -355,6 +385,12 @@ namespace ps
         {
             out.prefix_valid = true;
             out.prefix_traj.disc_traj_ = std::move(pre_pts);
+            if (pre_timing.segment_times.size() >= candidate)
+                out.prefix_traj.prefix_times.assign(pre_timing.segment_times.begin(),
+                                                    pre_timing.segment_times.begin() + candidate);
+            if (pre_timing.knot_velocities.size() >= candidate + 1)
+                out.prefix_traj.prefix_velocities.assign(pre_timing.knot_velocities.begin(),
+                                                         pre_timing.knot_velocities.begin() + candidate + 1);
             out.prefix_cost = gamma > 0.0
                                   ? pre_timing.prefix_integral + gamma * pre_timing.prefix_duration
                                   : action->getCost(out.prefix_traj, thread_id);

@@ -844,6 +844,78 @@ namespace ps
             return false;
         }
 
+        // Paper-style prefix warm-start: reuse cached durations for the ancestor prefix
+        // (segments 0..prefix_times.size()-1), and allocate only the new tail segments
+        // (anc -> C -> G) using HOP (seeded with the ancestor's exit velocity) or heuristic.
+        // Solves the full C^3-continuous Minimum-Snap QP with exact attitude constraints.
+        template <typename Feasible>
+        bool sampleWithPrefixWarmStart(const std::vector<double> &prefix_times,
+                                       const std::vector<Eigen::Vector3d> &prefix_velocities,
+                                       const Point &acceleration, Feasible feasible, MatDf &full,
+                                       Eigen::Index &via, const MotionLimits &limits,
+                                       FlightTiming &timing, double yaw = 0.0)
+        {
+            if (prefix_times.empty() || prefix_times.size() >= knots_.size())
+                return sampleConstrained(acceleration, feasible, full, via, limits, timing, yaw);
+            if (acceleration.norm() > limits.acceleration)
+                return false;
+
+            setWaypointAcceleration(via_, acceleration, yaw);
+            for (size_t i = 0; i < knots_.size(); ++i)
+            {
+                if (fix_accel_[i] && fixed_accel_[i].norm() > limits.acceleration)
+                    return false;
+            }
+
+            const size_t n = knots_.size();
+            const size_t p_segs = prefix_times.size();
+            // Build base tail durations once (HOP seeded with ancestor exit velocity, or heuristic).
+            std::vector<double> base_tail;
+            base_tail.reserve(n - 1 - p_segs);
+            const Eigen::Vector3d anc_vel = (prefix_velocities.size() > p_segs)
+                                                ? prefix_velocities[p_segs]
+                                                : Eigen::Vector3d::Zero();
+            for (size_t i = p_segs; i + 1 < n; ++i)
+            {
+                if constexpr (Dim == 3)
+                {
+                    if (use_hop_time_)
+                    {
+                        const Eigen::Vector3d v0 = (i == p_segs) ? anc_vel : Eigen::Vector3d::Zero();
+                        const Eigen::Vector3d a0 = fix_accel_[i] ? fixed_accel_[i] : Eigen::Vector3d::Zero();
+                        const Eigen::Vector3d a1 = fix_accel_[i + 1] ? fixed_accel_[i + 1] : Eigen::Vector3d::Zero();
+                        base_tail.push_back(hop_time::selectSegmentDuration(
+                            knots_[i], knots_[i + 1], v0, Eigen::Vector3d::Zero(), a0, a1,
+                            hop_gamma_, 4, 0.1));
+                        continue;
+                    }
+                }
+                const double dist = (knots_[i + 1] - knots_[i]).norm();
+                base_tail.push_back(std::max(0.1, dist / 25.0));
+            }
+
+            double tail_stretch = 1.0;
+            for (int attempt = 0; attempt < 8 && tail_stretch <= 30.0; ++attempt)
+            {
+                durations_.resize(n - 1);
+                for (size_t i = 0; i < p_segs; ++i)
+                    durations_[i] = prefix_times[i];
+                for (size_t i = p_segs; i + 1 < n; ++i)
+                    durations_[i] = tail_stretch * base_tail[i - p_segs];
+                solved_ = false;
+                if (!sample(feasible, full, via, &limits, &timing))
+                    return false;
+                if (timing.stretch == 1.0)
+                {
+                    timing.stretch = tail_stretch;
+                    timing.repaired = true;
+                    return true;
+                }
+                tail_stretch *= timing.stretch * 1.02;
+            }
+            return false;
+        }
+
         // Log-duration direct search minimizing snap_integral + gamma * T.
         template <typename Feasible, typename CheckFlight>
         void refineTimes(double gamma, const MotionLimits &limits, Feasible feasible,

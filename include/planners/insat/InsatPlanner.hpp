@@ -61,10 +61,14 @@ namespace ps
         };
 
         // Thread-safe evaluation of a discrete ancestor pose chain (S -> ... -> C -> G)
-        // using the exact same MinSnap/Quintic + HOP + flight_checker_ pipeline as InsatPlanner.
-        PinsatBranchResult evaluatePinsatBranch(const std::vector<StateVarsType>& chain,
-                                                const InsatActionPtrType& action,
-                                                int thread_id) const;
+        // using MinSnap + optional HOP + flight_checker_, warm-starting from the parent's
+        // cached (prefix_times, prefix_velocities) when available (paper-style prefix reuse).
+        PinsatBranchResult evaluatePinsatBranch(
+            const std::vector<StateVarsType>& chain,
+            const InsatActionPtrType& action,
+            int thread_id,
+            const std::vector<double>& parent_prefix_times = {},
+            const std::vector<Eigen::Vector3d>& parent_prefix_velocities = {}) const;
 
         TrajType generateLookaheadPrefix(InsatStatePtrType state, InsatStatePtrType successor,
                                          const InsatActionPtrType& action, double& prefix_cost);
