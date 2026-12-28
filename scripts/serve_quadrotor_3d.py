@@ -36,8 +36,16 @@ CONFIGS_DIR = Path(__file__).resolve().parents[1] / "examples" / "insat" / "quad
 
 
 def _parse_cfg(path: Path) -> dict:
-    """Parse a .cfg file for custom scene boxes/metadata."""
-    info = {"name": path.stem, "path": str(path), "scenario": "", "gamma": 100.0, "boxes": []}
+    """Parse a .cfg file for custom scene boxes/cylinders/windows metadata."""
+    info = {
+        "name": path.stem,
+        "path": str(path),
+        "scenario": "",
+        "gamma": 100.0,
+        "boxes": [],
+        "cylinders": [],
+        "windows": [],
+    }
     for raw in path.read_text(encoding="utf-8").splitlines():
         line = raw.split("#", 1)[0].strip()
         if "=" not in line:
@@ -52,8 +60,30 @@ def _parse_cfg(path: Path) -> dict:
                 pass
         elif key == "box":
             nums = [float(v) for v in val.split()]
-            if len(nums) == 6:
-                info["boxes"].append({"lo": nums[:3], "hi": nums[3:], "color": [0.32, 0.56, 0.78, 0.42]})
+            if len(nums) >= 6:
+                r = nums[6] if len(nums) >= 7 else 0.0
+                p = nums[7] if len(nums) >= 8 else 0.0
+                y = nums[8] if len(nums) >= 9 else 0.0
+                info["boxes"].append({"lo": nums[:3], "hi": nums[3:6], "rpy_deg": [r, p, y], "color": [0.32, 0.56, 0.78, 0.42]})
+        elif key == "cylinder":
+            nums = [float(v) for v in val.split()]
+            if len(nums) == 5:
+                info["cylinders"].append({
+                    "x": nums[0], "y": nums[1], "z0": nums[2], "z1": nums[3], "r": nums[4],
+                    "color": [0.92, 0.62, 0.20, 0.62],
+                })
+        elif key == "window":
+            nums = [float(v) for v in val.split()]
+            if len(nums) >= 3:
+                hw = nums[3] if len(nums) >= 4 else 0.6
+                hh = nums[4] if len(nums) >= 5 else 0.6
+                yaw_deg = nums[5] if len(nums) >= 6 else 0.0
+                pitch_deg = nums[6] if len(nums) >= 7 else 0.0
+                roll_deg = nums[7] if len(nums) >= 8 else 0.0
+                info["windows"].append({
+                    "center": nums[:3], "half_w": hw, "half_h": hh,
+                    "yaw_deg": yaw_deg, "pitch_deg": pitch_deg, "roll_deg": roll_deg,
+                })
     return info
 
 
@@ -76,7 +106,7 @@ def build_scene(mode_args: list[str]) -> dict:
         cfg_path = Path(mode_args[mode_args.index("--config") + 1])
         if cfg_path.is_file():
             cfg = _parse_cfg(cfg_path)
-            return {"boxes": cfg["boxes"], "windows": []}
+            return {"boxes": cfg["boxes"], "cylinders": cfg["cylinders"], "windows": cfg["windows"]}
     if "--cluttered" in mode_args:
         boxes = [
             {"lo": [7.0, -5.0, 0.0], "hi": [12.5, 2.5, 15.0], "color": [0.35, 0.55, 0.78, 0.42]},
@@ -118,7 +148,9 @@ def run_planner(binary: str, args: list[str], max_samples: int = 800) -> dict:
     if proc.returncode != 0:
         return {"ok": False, "error": proc.stderr.strip() or "No feasible trajectory", "ms": round(wall_ms, 1)}
 
-    reader = csv.DictReader(io.StringIO(proc.stdout))
+    reader = csv.DictReader(io.StringIO(
+        "\n".join(line for line in proc.stdout.splitlines() if not line.startswith("PINSAT ("))
+    ))
     rows = list(reader)
     if not rows:
         return {"ok": False, "error": "No CSV rows returned", "ms": round(wall_ms, 1)}
@@ -141,14 +173,14 @@ def run_planner(binary: str, args: list[str], max_samples: int = 800) -> dict:
         "thrust": col("thrust", 9.81),
     }
     stats = {
-        "ms": round(wall_ms, 1),
+        "ms": round(float(_grab(r"time = ([0-9.eE+-]+) ms", summary_text)) if _grab(r"time = ([0-9.eE+-]+) ms", summary_text) != "-" else wall_ms, 1),
         "raw_samples": len(rows),
-        "duration": _grab(r"Duration \(s\) = ([0-9.eE+-]+)", summary_text),
+        "duration": _grab(r"(?:Duration \(s\)|T) = ([0-9.eE+-]+)", summary_text),
         "expansions": _grab(r"expansions = (\d+)", summary_text),
         "length": _grab(r"length = ([0-9.eE+-]+)", summary_text),
         "snap": _grab(r"snap = ([0-9.eE+-]+)", summary_text),
         "J": _grab(r"J = ([0-9.eE+-]+)", summary_text),
-        "scale": _grab(r"initial time scale = ([0-9.eE+-]+)", summary_text),
+        "scale": _grab(r"(?:initial time scale|scale) = ([0-9.eE+-]+)", summary_text),
         "max_tilt": _grab(r"max tilt \(deg\) = ([0-9.eE+-]+)", summary_text),
     }
     return {"ok": True, "stats": stats, "samples": samples}
@@ -230,12 +262,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="row">
         <label>Mode</label>
         <select id="modeSel">
-          <option value="--window">--window</option>
-          <option value="--oblique">--oblique</option>
-          <option value="--course">--course</option>
-          <option value="--windows">--windows</option>
-          <option value="--cluttered">--cluttered</option>
-          <option value="">default wall</option>
           __CUSTOM_OPTIONS__
         </select>
       </div>
@@ -284,6 +310,33 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="row">
         <button id="benchBtn" style="width:100%">Benchmark All Scenes (直方图)</button>
       </div>
+      <div class="row">
+        <button id="editorBtn" style="width:100%">+ Design Scene (添加障碍物)</button>
+      </div>
+    </div>
+
+    <div id="editorCard" class="card" style="display:none;border-color:var(--accent);">
+      <h2 style="color:var(--accent);">Scene Designer</h2>
+      <div class="row"><label>Name</label><input id="edName" value="my_scene" style="width:140px"/></div>
+      <div class="row"><label>Start</label><input id="edStart" value="0 0 2" style="width:140px"/></div>
+      <div class="row"><label>Goal</label><input id="edGoal" value="50 10 6" style="width:140px"/></div>
+      <div class="row"><label>Bounds</label><input id="edBounds" value="-2 55 -10 18 0 16" style="width:140px"/></div>
+      <div class="row"><label>Step</label><input id="edStep" type="number" step="0.5" value="4" style="width:70px"/><label>gamma</label><input id="edGamma" type="number" step="10" value="100" style="width:70px"/></div>
+      <div class="sub" style="margin:6px 0 4px;">Boxes (x0 y0 z0 x1 y1 z1 [r p y°])</div>
+      <div id="edBoxes" style="display:flex;flex-direction:column;gap:4px;max-height:110px;overflow-y:auto;"></div>
+      <div class="sub" style="margin:6px 0 4px;">Cylinders (x y z0 z1 r)</div>
+      <div id="edCyls" style="display:flex;flex-direction:column;gap:4px;max-height:100px;overflow-y:auto;"></div>
+      <div class="sub" style="margin:6px 0 4px;">Windows (x y z hw hh [y p r°])</div>
+      <div id="edWins" style="display:flex;flex-direction:column;gap:4px;max-height:100px;overflow-y:auto;"></div>
+      <div class="row" style="margin-top:8px;flex-wrap:wrap;">
+        <button id="edAddBoxBtn" style="flex:1">+ Box</button>
+        <button id="edAddCylBtn" style="flex:1">+ Cyl</button>
+        <button id="edAddWinBtn" style="flex:1">+ Win</button>
+      </div>
+      <div class="row">
+        <button id="edSaveBtn" class="primary" style="width:100%">Save &amp; Run</button>
+      </div>
+      <div id="edStatus" class="sub" style="color:var(--accent);"></div>
     </div>
 
     <div class="sub">
@@ -431,11 +484,51 @@ const M4 = {
   }
 };
 
-function boxTris(lo, hi) {
+function cylTris(c, segs = 20) {
+  const out = [];
+  const pushTri = (a,b,c2,n) => { for (const v of [a,b,c2]) out.push(...v, ...n); };
+  for (let i = 0; i < segs; i++) {
+    const a0 = (i / segs) * Math.PI * 2, a1 = ((i + 1) / segs) * Math.PI * 2;
+    const x0 = c.x + c.r * Math.cos(a0), y0 = c.y + c.r * Math.sin(a0);
+    const x1 = c.x + c.r * Math.cos(a1), y1 = c.y + c.r * Math.sin(a1);
+    const nx = Math.cos((a0 + a1) * 0.5), ny = Math.sin((a0 + a1) * 0.5);
+    pushTri([x0,y0,c.z0],[x1,y1,c.z0],[x1,y1,c.z1],[nx,ny,0]);
+    pushTri([x0,y0,c.z0],[x1,y1,c.z1],[x0,y0,c.z1],[nx,ny,0]);
+    pushTri([c.x,c.y,c.z1],[x0,y0,c.z1],[x1,y1,c.z1],[0,0,1]);
+    pushTri([c.x,c.y,c.z0],[x1,y1,c.z0],[x0,y0,c.z0],[0,0,-1]);
+  }
+  return out;
+}
+
+function rpyAxes(rollDeg, pitchDeg, yawDeg) {
+  const r = (rollDeg || 0) * Math.PI / 180;
+  const p = (pitchDeg || 0) * Math.PI / 180;
+  const y = (yawDeg || 0) * Math.PI / 180;
+  const cr = Math.cos(r), sr = Math.sin(r), cp = Math.cos(p), sp = Math.sin(p), cy = Math.cos(y), sy = Math.sin(y);
+  return {
+    n:  [cy*cp, sy*cp, -sp],
+    ty: [cy*sp*sr - sy*cr, sy*sp*sr + cy*cr, cp*sr],
+    tz: [cy*sp*cr + sy*sr, sy*sp*cr - cy*sr, cp*cr],
+  };
+}
+
+function boxTris(lo, hi, rpyDeg = [0, 0, 0]) {
   const [x0,y0,z0] = lo, [x1,y1,z1] = hi;
+  const cx = (x0+x1)/2, cy = (y0+y1)/2, cz = (z0+z1)/2;
+  const ax = rpyAxes(rpyDeg[0], rpyDeg[1], rpyDeg[2]);
+  const xf = v => {
+    const lx = v[0]-cx, ly = v[1]-cy, lz = v[2]-cz;
+    return [cx + lx*ax.n[0] + ly*ax.ty[0] + lz*ax.tz[0],
+            cy + lx*ax.n[1] + ly*ax.ty[1] + lz*ax.tz[1],
+            cz + lx*ax.n[2] + ly*ax.ty[2] + lz*ax.tz[2]];
+  };
+  const rn = n => [n[0]*ax.n[0]+n[1]*ax.ty[0]+n[2]*ax.tz[0],
+                   n[0]*ax.n[1]+n[1]*ax.ty[1]+n[2]*ax.tz[1],
+                   n[0]*ax.n[2]+n[1]*ax.ty[2]+n[2]*ax.tz[2]];
   const out = [];
   const quad = (a,b,c,d,n) => {
-    for (const v of [a,b,c, a,c,d]) out.push(...v, ...n);
+    const nn = rn(n);
+    for (const v of [a,b,c, a,c,d]) out.push(...xf(v), ...nn);
   };
   quad([x0,y0,z0],[x1,y0,z0],[x1,y1,z0],[x0,y1,z0],[0,0,-1]);
   quad([x0,y0,z1],[x1,y0,z1],[x1,y1,z1],[x0,y1,z1],[0,0,1]);
@@ -446,20 +539,40 @@ function boxTris(lo, hi) {
   return out;
 }
 
-function windowLines(w) {
-  const yaw = (w.yaw_deg || 0) * Math.PI / 180;
-  const tx = -Math.sin(yaw), ty = Math.cos(yaw);
-  const hw = w.half_w, hh = w.half_h, [cx,cy,cz] = w.center;
-  const pts = [
-    [cx-hw*tx, cy-hw*ty, cz-hh],
-    [cx+hw*tx, cy+hw*ty, cz-hh],
-    [cx+hw*tx, cy+hw*ty, cz+hh],
-    [cx-hw*tx, cy-hw*ty, cz+hh],
-  ];
+function windowWallTris(w, wallHalfW = 10.0, wallHalfH = 7.0, halfThick = 0.04) {
+  const ax = rpyAxes(w.roll_deg || 0, w.pitch_deg || 0, w.yaw_deg || 0);
+  const [cx, cy, cz] = w.center;
+  const hw = w.half_w, hh = w.half_h;
   const out = [];
-  for (let i = 0; i < 4; i++) {
-    out.push(...pts[i], 0,0,1, ...pts[(i+1)%4], 0,0,1);
-  }
+  const addPanel = (u0, u1, v0, v1) => {
+    if (u1 <= u0 || v1 <= v0) return;
+    const pt = (u, v, d) => [
+      cx + d*ax.n[0] + u*ax.ty[0] + v*ax.tz[0],
+      cy + d*ax.n[1] + u*ax.ty[1] + v*ax.tz[1],
+      cz + d*ax.n[2] + u*ax.ty[2] + v*ax.tz[2],
+    ];
+    const q = (a,b,c,d,n) => { for (const p of [a,b,c, a,c,d]) out.push(...p, ...n); };
+    q(pt(u0,v0,halfThick), pt(u1,v0,halfThick), pt(u1,v1,halfThick), pt(u0,v1,halfThick), ax.n);
+    q(pt(u0,v0,-halfThick), pt(u0,v1,-halfThick), pt(u1,v1,-halfThick), pt(u1,v0,-halfThick), ax.n.map(x => -x));
+  };
+  addPanel(-wallHalfW, -hw, -wallHalfH, wallHalfH);
+  addPanel( hw,  wallHalfW, -wallHalfH, wallHalfH);
+  addPanel(-hw,  hw, -wallHalfH, -hh);
+  addPanel(-hw,  hw,  hh, wallHalfH);
+  return out;
+}
+
+function windowLines(w) {
+  const ax = rpyAxes(w.roll_deg || 0, w.pitch_deg || 0, w.yaw_deg || 0);
+  const hw = w.half_w, hh = w.half_h, [cx,cy,cz] = w.center;
+  const pt = (u, v) => [
+    cx + u*ax.ty[0] + v*ax.tz[0],
+    cy + u*ax.ty[1] + v*ax.tz[1],
+    cz + u*ax.ty[2] + v*ax.tz[2],
+  ];
+  const pts = [pt(-hw,-hh), pt(hw,-hh), pt(hw,hh), pt(-hw,hh)];
+  const out = [];
+  for (let i = 0; i < 4; i++) out.push(...pts[i], 0,0,1, ...pts[(i+1)%4], 0,0,1);
   return out;
 }
 
@@ -553,6 +666,8 @@ const drone = buildDroneBuffers();
 let state = {
   data: INITIAL_DATA,
   boxBufs: [],
+  cylBufs: [],
+  winWallBufs: [],
   winBufs: [],
   baseBuf: null,
   hopBuf: null,
@@ -585,7 +700,9 @@ function resetCamera() {
 
 function loadPayload(d) {
   state.data = d;
-  state.boxBufs = (d.scene.boxes || []).map(b => ({ buf: makeBuffer(boxTris(b.lo, b.hi)), color: b.color }));
+  state.boxBufs = (d.scene.boxes || []).map(b => ({ buf: makeBuffer(boxTris(b.lo, b.hi, b.rpy_deg || [0,0,0])), color: b.color }));
+  state.cylBufs = (d.scene.cylinders || []).map(c => ({ buf: makeBuffer(cylTris(c)), color: c.color || [0.92,0.62,0.20,0.62] }));
+  state.winWallBufs = (d.scene.windows || []).map(w => makeBuffer(windowWallTris(w)));
   state.winBufs = (d.scene.windows || []).map(w => makeBuffer(windowLines(w)));
   state.baseBuf = trajBuf(d.base);
   state.hopBuf = trajBuf(d.hop);
@@ -765,6 +882,219 @@ async function openBenchmark(refresh) {
     sub.textContent = 'Error: ' + err;
   }
 }
+// In-browser Scene Designer (live 3D box/cylinder/window preview + save to .cfg + run).
+const edCard = document.getElementById('editorCard');
+const edBoxesEl = document.getElementById('edBoxes');
+const edCylsEl = document.getElementById('edCyls');
+const edWinsEl = document.getElementById('edWins');
+
+function getEditorBoxes() {
+  const out = [];
+  edBoxesEl.querySelectorAll('input[data-geom]').forEach(inp => {
+    const nums = inp.value.trim().split(/\s+/).map(Number);
+    if (nums.length >= 6 && nums.every(Number.isFinite))
+      out.push({ lo: nums.slice(0,3), hi: nums.slice(3,6), rpy_deg: [nums[6]||0, nums[7]||0, nums[8]||0], color: [0.22, 0.80, 0.55, 0.42] });
+  });
+  return out;
+}
+function getEditorCyls() {
+  const out = [];
+  edCylsEl.querySelectorAll('input[data-geom]').forEach(inp => {
+    const nums = inp.value.trim().split(/\s+/).map(Number);
+    if (nums.length === 5 && nums.every(Number.isFinite))
+      out.push({ x: nums[0], y: nums[1], z0: nums[2], z1: nums[3], r: nums[4], color: [0.95, 0.65, 0.22, 0.62] });
+  });
+  return out;
+}
+function getEditorWins() {
+  const out = [];
+  edWinsEl.querySelectorAll('input[data-geom]').forEach(inp => {
+    const nums = inp.value.trim().split(/\s+/).map(Number);
+    if (nums.length >= 3 && nums.every(Number.isFinite))
+      out.push({ center: nums.slice(0,3), half_w: nums[3] ?? 0.6, half_h: nums[4] ?? 0.6, yaw_deg: nums[5] ?? 0, pitch_deg: nums[6] ?? 0, roll_deg: nums[7] ?? 0 });
+  });
+  return out;
+}
+function previewEditorAll() {
+  state.boxBufs = getEditorBoxes().map(b => ({ buf: makeBuffer(boxTris(b.lo, b.hi, b.rpy_deg)), color: b.color }));
+  state.cylBufs = getEditorCyls().map(c => ({ buf: makeBuffer(cylTris(c)), color: c.color }));
+  const wins = getEditorWins();
+  state.winWallBufs = wins.map(w => makeBuffer(windowWallTris(w)));
+  state.winBufs = wins.map(w => makeBuffer(windowLines(w)));
+}
+function addEditorRow(container, val, rpyLabels = null) {
+  const wrap = document.createElement('div');
+  wrap.style.cssText = 'border:1px solid rgba(255,255,255,0.07);border-radius:6px;padding:5px;background:rgba(11,16,25,0.35);';
+  const row = document.createElement('div');
+  row.style.cssText = 'display:flex;gap:4px;align-items:center;';
+  const inp = document.createElement('input');
+  inp.dataset.geom = '1';
+  inp.value = val;
+  inp.style.cssText = 'flex:1;font-family:monospace;font-size:11px;padding:3px 5px;';
+  const del = document.createElement('button');
+  del.textContent = '×';
+  del.style.cssText = 'padding:2px 6px;';
+  del.onclick = () => { wrap.remove(); previewEditorAll(); };
+  row.appendChild(inp); row.appendChild(del);
+  wrap.appendChild(row);
+
+  const sGrid = document.createElement('div');
+  sGrid.style.cssText = 'display:flex;flex-direction:column;gap:2px;margin-top:4px;';
+  const makeSliderRow = (label, min, max, step, onChange) => {
+    const sr = document.createElement('div');
+    sr.style.cssText = 'display:flex;align-items:center;gap:4px;font-size:10px;color:var(--muted);';
+    const lbl = document.createElement('span');
+    lbl.textContent = label;
+    lbl.style.cssText = 'width:14px;';
+    const sl = document.createElement('input');
+    sl.type = 'range'; sl.min = String(min); sl.max = String(max); sl.step = String(step); sl.value = '0';
+    sl.style.cssText = 'flex:1;height:12px;';
+    const nb = document.createElement('input');
+    nb.type = 'number'; nb.step = String(step); nb.value = '0';
+    nb.style.cssText = 'width:46px;font-size:10px;padding:1px 3px;';
+    sl.oninput = () => { nb.value = sl.value; onChange(); };
+    nb.oninput = () => { sl.value = Math.max(min, Math.min(max, Number(nb.value) || 0)); onChange(); };
+    sr.appendChild(lbl); sr.appendChild(sl); sr.appendChild(nb);
+    sGrid.appendChild(sr);
+    return { sl, nb, set(v) { nb.value = Number(v.toFixed(2)); sl.value = Math.max(min, Math.min(max, v)); } };
+  };
+
+  if (container === edBoxesEl) {
+    // Box: X/Y/Z sliders move center while preserving size; R/P/Y sliders rotate around center.
+    let cxS, cyS, czS, angS = [];
+    const syncText = () => {
+      const p = inp.value.trim().split(/\s+/).map(Number);
+      if (p.length < 6 || p.slice(0, 6).some(v => !Number.isFinite(v))) return;
+      const hx = (p[3] - p[0]) / 2, hy = (p[4] - p[1]) / 2, hz = (p[5] - p[2]) / 2;
+      const cx = Number(cxS.nb.value) || 0, cy = Number(cyS.nb.value) || 0, cz = Number(czS.nb.value) || 0;
+      const out = [cx-hx, cy-hy, cz-hz, cx+hx, cy+hy, cz+hz].map(v => v.toFixed(2).replace(/\.00$/, ''));
+      for (const a of angS) out.push(String(Number(a.nb.value) || 0));
+      inp.value = out.join(' ');
+      previewEditorAll();
+    };
+    const syncUI = () => {
+      const p = inp.value.trim().split(/\s+/).map(Number);
+      if (p.length >= 6 && p.slice(0, 6).every(Number.isFinite)) {
+        cxS.set((p[0]+p[3])/2); cyS.set((p[1]+p[4])/2); czS.set((p[2]+p[5])/2);
+      }
+      for (let i = 0; i < 3; i++) angS[i].set(Number.isFinite(p[6+i]) ? p[6+i] : 0);
+      previewEditorAll();
+    };
+    cxS = makeSliderRow('X', -5, 60, 0.5, syncText);
+    cyS = makeSliderRow('Y', -15, 25, 0.5, syncText);
+    czS = makeSliderRow('Z', 0, 18, 0.5, syncText);
+    for (const lbl of ['R', 'P', 'Y']) angS.push(makeSliderRow(lbl, -180, 180, 1, syncText));
+    inp.oninput = syncUI;
+    wrap.appendChild(sGrid);
+    container.appendChild(wrap);
+    syncUI();
+  } else if (container === edCylsEl) {
+    // Cylinder: X/Y center + radius r sliders.
+    let xS, yS, rS;
+    const syncText = () => {
+      const p = inp.value.trim().split(/\s+/).map(Number);
+      const z0 = Number.isFinite(p[2]) ? p[2] : 0, z1 = Number.isFinite(p[3]) ? p[3] : 12;
+      inp.value = [xS.nb.value, yS.nb.value, z0, z1, rS.nb.value].join(' ');
+      previewEditorAll();
+    };
+    const syncUI = () => {
+      const p = inp.value.trim().split(/\s+/).map(Number);
+      xS.set(Number.isFinite(p[0]) ? p[0] : 0);
+      yS.set(Number.isFinite(p[1]) ? p[1] : 0);
+      rS.set(Number.isFinite(p[4]) ? p[4] : 1.5);
+      previewEditorAll();
+    };
+    xS = makeSliderRow('X', -5, 60, 0.5, syncText);
+    yS = makeSliderRow('Y', -15, 25, 0.5, syncText);
+    rS = makeSliderRow('r', 0.2, 6, 0.1, syncText);
+    inp.oninput = syncUI;
+    wrap.appendChild(sGrid);
+    container.appendChild(wrap);
+    syncUI();
+  } else if (container === edWinsEl) {
+    // Window: X/Y/Z center + Y/P/R rotation sliders.
+    let xS, yS, zS, angS = [];
+    const syncText = () => {
+      const p = inp.value.trim().split(/\s+/).map(Number);
+      const hw = Number.isFinite(p[3]) ? p[3] : 0.8, hh = Number.isFinite(p[4]) ? p[4] : 0.8;
+      const out = [xS.nb.value, yS.nb.value, zS.nb.value, hw, hh];
+      for (const a of angS) out.push(String(Number(a.nb.value) || 0));
+      inp.value = out.join(' ');
+      previewEditorAll();
+    };
+    const syncUI = () => {
+      const p = inp.value.trim().split(/\s+/).map(Number);
+      xS.set(Number.isFinite(p[0]) ? p[0] : 0);
+      yS.set(Number.isFinite(p[1]) ? p[1] : 0);
+      zS.set(Number.isFinite(p[2]) ? p[2] : 3);
+      for (let i = 0; i < 3; i++) angS[i].set(Number.isFinite(p[5+i]) ? p[5+i] : 0);
+      previewEditorAll();
+    };
+    xS = makeSliderRow('X', -5, 60, 0.5, syncText);
+    yS = makeSliderRow('Y', -15, 25, 0.5, syncText);
+    zS = makeSliderRow('Z', 0, 18, 0.5, syncText);
+    for (const lbl of ['Y', 'P', 'R']) angS.push(makeSliderRow(lbl, -180, 180, 1, syncText));
+    inp.oninput = syncUI;
+    wrap.appendChild(sGrid);
+    container.appendChild(wrap);
+    syncUI();
+  } else {
+    inp.oninput = previewEditorAll;
+    container.appendChild(wrap);
+    previewEditorAll();
+  }
+}
+document.getElementById('editorBtn').onclick = () => {
+  const show = edCard.style.display === 'none';
+  edCard.style.display = show ? 'block' : 'none';
+  if (show && edBoxesEl.children.length === 0 && edCylsEl.children.length === 0 && edWinsEl.children.length === 0) {
+    addEditorRow(edBoxesEl, '10 -4 0 14 4 12 0 15 20', ['R', 'P', 'Y']);
+    addEditorRow(edCylsEl, '28 6 0 12 2.2');
+    addEditorRow(edWinsEl, '20 3 4 0.8 0.8 0 0 0', ['Y', 'P', 'R']);
+    addEditorRow(edWinsEl, '38 7 5 0.8 0.8 15 10 0', ['Y', 'P', 'R']);
+  } else if (show) {
+    previewEditorAll();
+  }
+};
+document.getElementById('edAddBoxBtn').onclick = () => addEditorRow(edBoxesEl, '15 -2 0 19 6 12 0 0 0', ['R', 'P', 'Y']);
+document.getElementById('edAddCylBtn').onclick = () => addEditorRow(edCylsEl, '22 2 0 12 1.8');
+document.getElementById('edAddWinBtn').onclick = () => addEditorRow(edWinsEl, '30 4 4 0.8 0.8 0 0 0', ['Y', 'P', 'R']);
+document.getElementById('edSaveBtn').onclick = async () => {
+  const st = document.getElementById('edStatus');
+  const boxes = Array.from(edBoxesEl.querySelectorAll('input[data-geom]')).map(i => i.value.trim()).filter(Boolean);
+  const cylinders = Array.from(edCylsEl.querySelectorAll('input[data-geom]')).map(i => i.value.trim()).filter(Boolean);
+  const windows = Array.from(edWinsEl.querySelectorAll('input[data-geom]')).map(i => i.value.trim()).filter(Boolean);
+  st.textContent = 'Saving & running...';
+  try {
+    const res = await fetch('/api/save_scene', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: document.getElementById('edName').value.trim(),
+        start: document.getElementById('edStart').value.trim(),
+        goal: document.getElementById('edGoal').value.trim(),
+        bounds: document.getElementById('edBounds').value.trim(),
+        step: document.getElementById('edStep').value,
+        gamma: document.getElementById('edGamma').value,
+        boxes, cylinders, windows,
+      }),
+    });
+    const d = await res.json();
+    if (!res.ok) { st.textContent = 'Error: ' + (d.error || 'failed'); return; }
+    const sel = document.getElementById('modeSel');
+    if (!Array.from(sel.options).some(o => o.value === d.mode)) {
+      const opt = document.createElement('option');
+      opt.value = d.mode;
+      opt.textContent = '[custom] ' + d.name;
+      sel.appendChild(opt);
+    }
+    loadPayload(d);
+    st.textContent = 'Saved ' + d.name + '.cfg & loaded!';
+  } catch (err) {
+    st.textContent = 'Error: ' + err;
+  }
+};
+
 document.getElementById('benchBtn').onclick = () => openBenchmark(false);
 document.getElementById('benchRefreshBtn').onclick = () => openBenchmark(true);
 
@@ -806,9 +1136,11 @@ function render(ts) {
   if (document.getElementById('showHop').checked) drawBuf(state.hopBuf, gl.LINE_STRIP, [1.0, 0.27, 0.80, 1.0], 0, vp);
   // Windows.
   for (const wb of state.winBufs) drawBuf(wb, gl.LINES, [1.0, 0.25, 0.30, 1.0], 0, vp);
-  // Solid/translucent boxes (drawn after opaque lines for readability).
+  // Solid/translucent boxes, cylinders, and walls with window cutouts.
   gl.depthMask(false);
   for (const b of state.boxBufs) drawBuf(b.buf, gl.TRIANGLES, b.color, 1, vp);
+  for (const cb of state.cylBufs) drawBuf(cb.buf, gl.TRIANGLES, cb.color, 1, vp);
+  for (const wwb of state.winWallBufs) drawBuf(wwb, gl.TRIANGLES, [0.85, 0.24, 0.30, 0.18], 1, vp);
   gl.depthMask(true);
 
   // Quadrotor body & live HUD.
@@ -927,21 +1259,11 @@ def build_benchmark(binary: str, planner: str = "pinsat", threads: int = 8, refr
             return cached
     extra_p = ["--pinsat", "--threads", str(threads)] if planner == "pinsat" else []
     items = []
-    for label, mode, gamma in BENCHMARK_SCENARIOS:
-        base_args = [mode, "--gamma", str(gamma)] + extra_p
-        hop_args = base_args + ["--hop-time"]
-        items.append({
-            "label": label,
-            "mode": mode,
-            "gamma": gamma,
-            "base": _run_summary(binary, base_args),
-            "hop": _run_summary(binary, hop_args),
-        })
     for cfg in discover_custom_scenes():
         base_args = ["--config", cfg["path"], "--gamma", str(cfg["gamma"])] + extra_p
         hop_args = base_args + ["--hop-time"]
         items.append({
-            "label": cfg["name"],
+            "label": cfg["name"].replace("scene_", ""),
             "mode": "cfg:" + cfg["path"],
             "gamma": cfg["gamma"],
             "base": _run_summary(binary, base_args),
@@ -956,7 +1278,7 @@ def build_payload(binary: str, mode: str, gamma: float, refresh: bool = False) -
     if mode.startswith("cfg:"):
         cfg_path = mode[4:]
         safe_mode = "cfg_" + Path(cfg_path).stem
-        base_args = ["--config", cfg_path, "--gamma", str(gamma)]
+        base_args = ["--config", cfg_path, "--pinsat", "--threads", "8", "--dump-csv", "--gamma", str(gamma)]
     else:
         safe_mode = (mode or "default").lstrip("-")
         base_args = ([mode] if mode else []) + (["--gamma", str(gamma)] if gamma > 0 else [])
@@ -989,18 +1311,26 @@ def main() -> None:
     args = parser.parse_args()
 
     margs = args.mode_args[1:] if args.mode_args and args.mode_args[0] == "--" else args.mode_args
-    mode = next((a for a in margs if a in {"--window", "--windows", "--course", "--oblique", "--cluttered"}), "--course")
-    gamma = 100.0
+    custom_scenes = discover_custom_scenes()
+    default_cfg = next((c for c in custom_scenes if c["name"] == "scene_gauntlet"), custom_scenes[0] if custom_scenes else None)
+    if "--config" in margs:
+        cfg_p = margs[margs.index("--config") + 1]
+        mode = "cfg:" + cfg_p
+    elif default_cfg is not None:
+        mode = "cfg:" + default_cfg["path"]
+    else:
+        mode = "--course"
+    gamma = default_cfg["gamma"] if default_cfg is not None else 100.0
     if "--gamma" in margs:
         idx = margs.index("--gamma")
         if idx + 1 < len(margs):
             gamma = float(margs[idx + 1])
 
-    print(f"Running initial scenario: {mode or 'default'} (gamma={gamma}) ...")
+    print(f"Running initial scenario: {mode} (gamma={gamma}) ...")
     initial_payload = build_payload(args.binary, mode, gamma)
     custom_opts = "".join(
-        f'<option value="cfg:{c["path"]}">[custom] {c["name"]}</option>'
-        for c in discover_custom_scenes()
+        f'<option value="cfg:{c["path"]}">{c["name"].replace("scene_", "")}</option>'
+        for c in custom_scenes
     )
     html_bytes = (
         HTML_PAGE
@@ -1012,6 +1342,55 @@ def main() -> None:
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *a):
             pass
+
+        def do_POST(self):
+            parsed = urlparse(self.path)
+            if parsed.path != "/api/save_scene":
+                self.send_response(404)
+                self.end_headers()
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8")
+            req = json.loads(raw)
+            name = re.sub(r"[^a-zA-Z0-9_-]+", "_", req.get("name", "my_scene")).strip("_") or "my_scene"
+            gamma = float(req.get("gamma", 100) or 100)
+            step = float(req.get("step", 4) or 4)
+            lines = [
+                f"# Custom scene created in browser: {name}",
+                "scenario = custom",
+                "planner = pinsat",
+                "threads = 8",
+                "hop_time = false",
+                f"gamma = {gamma:g}",
+                f"start = {req.get('start', '0 0 2')}",
+                f"goal = {req.get('goal', '50 10 6')}",
+                f"bounds = {req.get('bounds', '-2 55 -10 18 0 16')}",
+                f"step = {step:g}",
+            ]
+            for b in req.get("boxes", []):
+                nums = [float(v) for v in str(b).split()]
+                if len(nums) >= 6:
+                    lines.append("box = " + " ".join(f"{v:g}" for v in nums[:9]))
+            for c in req.get("cylinders", []):
+                nums = [float(v) for v in str(c).split()]
+                if len(nums) == 5:
+                    lines.append("cylinder = " + " ".join(f"{v:g}" for v in nums))
+            for w in req.get("windows", []):
+                nums = [float(v) for v in str(w).split()]
+                if len(nums) >= 3:
+                    lines.append("window = " + " ".join(f"{v:g}" for v in nums[:8]))
+            CONFIGS_DIR.mkdir(parents=True, exist_ok=True)
+            cfg_path = CONFIGS_DIR / f"{name}.cfg"
+            cfg_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            mode = "cfg:" + str(cfg_path)
+            payload = build_payload(args.binary, mode, gamma, refresh=True)
+            payload["name"] = name
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
         def do_GET(self):
             parsed = urlparse(self.path)

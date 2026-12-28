@@ -227,13 +227,45 @@ namespace
     // Config-driven custom 3D scene (loaded via --config with scenario = custom).
     struct CustomScene
     {
+        static Eigen::Matrix3d rpyMatrix(double roll, double pitch, double yaw)
+        {
+            const double cr = std::cos(roll), sr = std::sin(roll);
+            const double cp = std::cos(pitch), sp = std::sin(pitch);
+            const double cy = std::cos(yaw), sy = std::sin(yaw);
+            Eigen::Matrix3d R;
+            R << cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr,
+                 sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr,
+                 -sp,     cp * sr,                cp * cr;
+            return R;
+        }
+
+        struct OBB
+        {
+            Box3D local;
+            Point center;
+            Eigen::Matrix3d R = Eigen::Matrix3d::Identity();
+            bool rotated = false;
+        };
+
+        struct Cylinder
+        {
+            double x, y, z0, z1, r;
+        };
+        struct Aperture
+        {
+            Point center;
+            double half_w, half_h, yaw_rad, pitch_rad = 0.0, roll_rad = 0.0;
+        };
+
         bool enabled = false;
         Point start_pos{0.0, 0.0, 2.0};
         Point goal_pos{40.0, 10.0, 6.0};
         Point lo{-5.0, -10.0, 0.0};
         Point hi{55.0, 20.0, 18.0};
         double step = 5.0;
-        std::vector<Box3D> boxes;
+        std::vector<OBB> boxes;
+        std::vector<Cylinder> cylinders;
+        std::vector<Aperture> windows;
 
         static CustomScene &instance()
         {
@@ -248,10 +280,78 @@ namespace
                    p.z() >= lo.z() && p.z() <= hi.z();
         }
 
+        static bool segmentHitsCylinder(const Point &a, const Point &b, const Cylinder &c)
+        {
+            // Check Z overlap first, then closest distance in XY plane against inflated radius.
+            const double dz = b.z() - a.z();
+            double t0 = 0.0, t1 = 1.0;
+            if (std::abs(dz) < 1e-12)
+            {
+                if (a.z() < c.z0 - Window::thickness || a.z() > c.z1 + Window::thickness)
+                    return false;
+            }
+            else
+            {
+                double tz0 = (c.z0 - Window::thickness - a.z()) / dz;
+                double tz1 = (c.z1 + Window::thickness - a.z()) / dz;
+                if (tz0 > tz1) std::swap(tz0, tz1);
+                t0 = std::max(t0, tz0);
+                t1 = std::min(t1, tz1);
+                if (t0 > t1) return false;
+            }
+            const double ax = a.x() - c.x, ay = a.y() - c.y;
+            const double dx = b.x() - a.x(), dy = b.y() - a.y();
+            const double seg_len2 = dx * dx + dy * dy;
+            double tc = t0;
+            if (seg_len2 > 1e-12)
+                tc = std::clamp(-(ax * dx + ay * dy) / seg_len2, t0, t1);
+            const double px = ax + tc * dx, py = ay + tc * dy;
+            const double r_inf = c.r + Window::radius;
+            return (px * px + py * py) <= r_inf * r_inf;
+        }
+
+        static bool segmentClearsAperture(const Point &a, const Point &b, const Aperture &w)
+        {
+            const Eigen::Matrix3d R = rpyMatrix(w.roll_rad, w.pitch_rad, w.yaw_rad);
+            const Point normal = R.col(0);
+            const Point tangent_y = R.col(1);
+            const Point tangent_z = R.col(2);
+            const double da = (a - w.center).dot(normal);
+            const double db = (b - w.center).dot(normal);
+            const double reach = Window::half_depth + 0.05;
+            if (std::max(da, db) < -reach || std::min(da, db) > reach)
+                return true;
+            // Crossing the rotated 3D wall plane: check local aperture bounds at intersection.
+            const double denom = db - da;
+            const double t = (std::abs(denom) > 1e-12) ? std::clamp(-da / denom, 0.0, 1.0) : 0.5;
+            const Point p = a + t * (b - a);
+            const Point rel = p - w.center;
+            return std::abs(rel.dot(tangent_y)) <= w.half_w && std::abs(rel.dot(tangent_z)) <= w.half_h;
+        }
+
         bool clearSegment(const Point &a, const Point &b) const
         {
-            for (const auto &box : boxes)
-                if (segmentHitsBox(a, b, box))
+            for (const auto &obb : boxes)
+            {
+                if (!obb.rotated)
+                {
+                    if (segmentHitsBox(a, b, obb.local))
+                        return false;
+                }
+                else
+                {
+                    const Eigen::Matrix3d Rt = obb.R.transpose();
+                    const Point al = Rt * (a - obb.center) + obb.center;
+                    const Point bl = Rt * (b - obb.center) + obb.center;
+                    if (segmentHitsBox(al, bl, obb.local))
+                        return false;
+                }
+            }
+            for (const auto &cyl : cylinders)
+                if (segmentHitsCylinder(a, b, cyl))
+                    return false;
+            for (const auto &win : windows)
+                if (!segmentClearsAperture(a, b, win))
                     return false;
             return true;
         }
@@ -513,6 +613,7 @@ int main(int argc, char **argv)
     bool repair = false;
     bool hop_time = false;
     bool use_pinsat = false;
+    bool dump_csv = false;
     int num_threads = 4;
     double gamma = 0;
     std::string mode;
@@ -528,6 +629,10 @@ int main(int argc, char **argv)
             hop_time = true;
         else if (arg == "--pinsat")
             use_pinsat = true;
+        else if (arg == "--dump-csv")
+            dump_csv = true;
+        else if (arg == "--insat")
+            use_pinsat = false;
         else if (arg == "--threads")
         {
             if (i + 1 >= argc)
@@ -607,9 +712,38 @@ int main(int argc, char **argv)
                 else if (key == "box")
                 {
                     std::istringstream iss(val);
-                    double x0, y0, z0, x1, y1, z1;
+                    double x0, y0, z0, x1, y1, z1, roll_d = 0.0, pitch_d = 0.0, yaw_d = 0.0;
                     if (iss >> x0 >> y0 >> z0 >> x1 >> y1 >> z1)
-                        CustomScene::instance().boxes.push_back({Point(x0, y0, z0), Point(x1, y1, z1)});
+                    {
+                        CustomScene::OBB obb;
+                        obb.local = {Point(x0, y0, z0), Point(x1, y1, z1)};
+                        obb.center = 0.5 * (obb.local.lo + obb.local.hi);
+                        if (iss >> roll_d >> pitch_d >> yaw_d)
+                        {
+                            obb.rotated = (std::abs(roll_d) > 1e-9 || std::abs(pitch_d) > 1e-9 || std::abs(yaw_d) > 1e-9);
+                            if (obb.rotated)
+                                obb.R = CustomScene::rpyMatrix(roll_d * radians, pitch_d * radians, yaw_d * radians);
+                        }
+                        CustomScene::instance().boxes.push_back(obb);
+                    }
+                }
+                else if (key == "cylinder")
+                {
+                    std::istringstream iss(val);
+                    double x, y, z0, z1, r;
+                    if (iss >> x >> y >> z0 >> z1 >> r)
+                        CustomScene::instance().cylinders.push_back({x, y, z0, z1, r});
+                }
+                else if (key == "window")
+                {
+                    std::istringstream iss(val);
+                    double x, y, z, hw = 0.6, hh = 0.6, yaw_d = 0.0, pitch_d = 0.0, roll_d = 0.0;
+                    if (iss >> x >> y >> z)
+                    {
+                        iss >> hw >> hh >> yaw_d >> pitch_d >> roll_d;
+                        CustomScene::instance().windows.push_back(
+                            {Point(x, y, z), hw, hh, yaw_d * radians, pitch_d * radians, roll_d * radians});
+                    }
                 }
                 else if (key == "repair")
                     repair = parseBool(val);
@@ -890,6 +1024,24 @@ int main(int argc, char **argv)
                   << " | scale = " << p_timing.stretch
                   << " | cols = " << p_traj.disc_traj_.cols()
                   << "\n";
+        if (dump_csv && p_traj.disc_traj_.cols() > 0 && p_timing.samples.cols() == p_traj.disc_traj_.cols())
+        {
+            const auto &pts = p_traj.disc_traj_;
+            const auto &sm = p_timing.samples;
+            std::cout << "t,x,y,z,vx,vy,vz,ax,ay,az,jx,jy,jz,roll,pitch,yaw,thrust,wx,wy,wz\n";
+            for (Eigen::Index i = 0; i < pts.cols(); ++i)
+            {
+                const Eigen::Vector3d a = sm.block<3, 1>(4, i);
+                const Eigen::Vector3d j = sm.block<3, 1>(7, i);
+                const auto cmd = vehicle.command(a, j);
+                std::cout << sm(0, i) << ',' << pts(0, i) << ',' << pts(1, i) << ',' << pts(2, i)
+                          << ',' << sm(1, i) << ',' << sm(2, i) << ',' << sm(3, i)
+                          << ',' << a.x() << ',' << a.y() << ',' << a.z()
+                          << ',' << j.x() << ',' << j.y() << ',' << j.z()
+                          << ',' << cmd.roll << ',' << cmd.pitch << ",0," << cmd.thrust
+                          << ',' << cmd.body_rate.x() << ',' << cmd.body_rate.y() << ',' << cmd.body_rate.z() << '\n';
+            }
+        }
         return 0;
     }
 

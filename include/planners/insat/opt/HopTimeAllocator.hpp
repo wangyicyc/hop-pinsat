@@ -147,8 +147,12 @@ namespace ps
 
             const auto &table = getDefaultTable<Order>();
             const double dt = table.dt;
+            const double dist = (p0 - p1).norm();
             const int min_h = std::max(1, static_cast<int>(std::ceil(min_duration / dt)));
-            const int max_h = 120;
+            // Cap the search horizon using a realistic minimum cruise speed (~3.0 m/s)
+            // so short lattice steps do not crawl and inflate g(C).
+            const double dist_cap = std::max(min_duration + 0.3, dist / 3.0);
+            const int max_h = std::min(120, std::max(min_h + 1, static_cast<int>(std::ceil(dist_cap / dt))));
 
             // Use caller's gamma when provided; otherwise use a balanced default so
             // time-optimal selection does not trivially pick max_horizon.

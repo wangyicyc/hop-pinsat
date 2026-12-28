@@ -778,40 +778,6 @@ namespace ps
                 {
                     // Record the total stretch factor used to reach a dynamically feasible QP solution.
                     timing.stretch = stretch;
-                    // One-pass velocity-coupled HOP refinement: feed the solved continuous knot velocities
-                    // back into HOP to recompute segment durations; keep it only if feasible and better.
-                    if constexpr (Dim == 3)
-                    {
-                        if (use_hop_time_ && knots_.size() >= 3 &&
-                            timing.knot_velocities.size() == knots_.size())
-                        {
-                            const auto prev_durations = durations_;
-                            const auto refined_durations = hop_time::allocateDurations(
-                                knots_, fix_accel_, fixed_accel_, hop_gamma_, 4, stretch, 0.1,
-                                timing.knot_velocities);
-                            durations_ = refined_durations;
-                            solved_ = false;
-                            MatDf trial_full;
-                            Eigen::Index trial_via = 0;
-                            FlightTiming trial_timing;
-                            const double eval_gamma = hop_gamma_ > 0.0 ? hop_gamma_ : 100.0;
-                            if (sample(feasible, trial_full, trial_via, &limits, &trial_timing) &&
-                                trial_timing.stretch == 1.0 &&
-                                trial_timing.objective(eval_gamma) < timing.objective(eval_gamma))
-                            {
-                                trial_timing.stretch = stretch;
-                                full = std::move(trial_full);
-                                via = trial_via;
-                                timing = std::move(trial_timing);
-                            }
-                            else
-                            {
-                                durations_ = prev_durations;
-                                solved_ = false;
-                                solve();
-                            }
-                        }
-                    }
                     return true;
                 }
                 stretch *= timing.stretch * 1.02;
