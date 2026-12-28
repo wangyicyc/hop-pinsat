@@ -548,22 +548,10 @@ TrajType InsatPlanner::generateLookaheadPrefix(InsatStatePtrType state, InsatSta
                 const auto spacing = planner_params_.find("flight_spacing");
                 const double resolution = spacing == planner_params_.end() ? 0.5 : spacing->second;
 
-                // Templated helper shared by both QuinticPath<3> and MinSnapPath<3>.
                 // Returns true only when the COMPLETE S -> ... -> C -> G trajectory is feasible.
                 auto solveAttitude = [&](auto path_tag) -> bool
                 {
                     using Path3 = typename decltype(path_tag)::type;
-                    // Optional log-duration optimization on complete feasible trajectories (when gamma > 0).
-                    auto refine = [&](Path3 &path, MatDf &points)
-                    {
-                        if (gamma <= 0 || !planner_params_["optimize_times"])
-                            return;
-                        const auto check = [&](const MatDf &trial, const FlightTiming &flight)
-                        {
-                            return !flight_checker_ || flight_checker_(trial, flight);
-                        };
-                        path.refineTimes(gamma, *flight_limits_, feasible, check, points, via, timing);
-                    };
 
                     // Unified 5D/6D flow (single window is simply a 1-waypoint case of multi-window):
                     // preserve every ancestor window's prescribed acceleration and yaw.
@@ -705,7 +693,6 @@ TrajType InsatPlanner::generateLookaheadPrefix(InsatStatePtrType state, InsatSta
                                           : action->getCost(prefix);
                         return false; // Prefix valid, tail incomplete.
                     }
-                    refine(joint, full.disc_traj_);
                     savePrefix();
                     return true;
                 };

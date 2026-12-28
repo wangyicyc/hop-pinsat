@@ -916,46 +916,5 @@ namespace ps
             return false;
         }
 
-        // Log-duration direct search minimizing snap_integral + gamma * T.
-        template <typename Feasible, typename CheckFlight>
-        void refineTimes(double gamma, const MotionLimits &limits, Feasible feasible,
-                         CheckFlight check, MatDf &points, Eigen::Index &via, FlightTiming &best)
-        {
-            const bool repaired = best.repaired;
-            const double seed = best.objective(gamma);
-            auto times = best.segment_times;
-            const double initial_stretch = best.stretch;
-            for (double step : {0.20, 0.10, 0.05, 0.025, 0.0125})
-            {
-                for (size_t axis = 0; axis <= times.size(); ++axis)
-                {
-                    const auto origin = times;
-                    for (double direction : {-1.0, 1.0})
-                    {
-                        auto trial = origin;
-                        for (size_t i = 0; i < trial.size(); ++i)
-                            if (axis == i || axis == trial.size())
-                                trial[i] *= std::exp(direction * step);
-                        setDurations(trial);
-                        MatDf candidate;
-                        Eigen::Index crossing = 0;
-                        FlightTiming timing;
-                        if (!sample(feasible, candidate, crossing, &limits, &timing) ||
-                            timing.stretch != 1.0 || timing.objective(gamma) >= best.objective(gamma) ||
-                            !check(candidate, timing))
-                            continue;
-                        times = std::move(trial);
-                        points = std::move(candidate);
-                        via = crossing;
-                        best = std::move(timing);
-                    }
-                }
-            }
-            setDurations(times);
-            solve();
-            best.repaired = repaired;
-            best.seed_objective = seed;
-            best.stretch = initial_stretch;
-        }
     };
 }

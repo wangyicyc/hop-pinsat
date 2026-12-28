@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <fstream>
 #include <iostream>
 #include <iomanip>
+#include <sstream>
 
 namespace
 {
@@ -222,6 +224,39 @@ namespace
         }
     };
 
+    // Config-driven custom 3D scene (loaded via --config with scenario = custom).
+    struct CustomScene
+    {
+        bool enabled = false;
+        Point start_pos{0.0, 0.0, 2.0};
+        Point goal_pos{40.0, 10.0, 6.0};
+        Point lo{-5.0, -10.0, 0.0};
+        Point hi{55.0, 20.0, 18.0};
+        double step = 5.0;
+        std::vector<Box3D> boxes;
+
+        static CustomScene &instance()
+        {
+            static CustomScene scene;
+            return scene;
+        }
+
+        bool inBounds(const Point &p) const
+        {
+            return p.x() >= lo.x() && p.x() <= hi.x() &&
+                   p.y() >= lo.y() && p.y() <= hi.y() &&
+                   p.z() >= lo.z() && p.z() <= hi.z();
+        }
+
+        bool clearSegment(const Point &a, const Point &b) const
+        {
+            for (const auto &box : boxes)
+                if (segmentHitsBox(a, b, box))
+                    return false;
+            return true;
+        }
+    };
+
     // Rotated dividing wall through center with normal (cos yaw_w, sin yaw_w, 0);
     // only trajectories passing near the rotated aperture may cross the wall plane.
     bool clearObliqueWallSegment(const Point &a, const Point &b, const Point &center, double yaw_w)
@@ -268,11 +303,15 @@ namespace
 
         bool validPoint(const Point &p) const
         {
+            if (CustomScene::instance().enabled)
+                return CustomScene::instance().inBounds(p);
             return cluttered_ ? ClutteredCourse::inCorridor(p) : inBounds(p);
         }
 
         bool validSegment(const Point &a, const Point &b) const
         {
+            if (CustomScene::instance().enabled)
+                return CustomScene::instance().clearSegment(a, b);
             if (cluttered_)
                 return ClutteredCourse::clearSegment3D(a, b);
             if (oblique_)
@@ -455,7 +494,7 @@ int main(int argc, char **argv)
 {
     /*
      * Reading Map (single unified pipeline for 3D / 5D / 6D modes):
-     *   Module 1 : Parse CLI flags (--min-snap, --gamma, --optimize-times, --repair, mode)
+     *   Module 1 : Parse CLI flags / --config file (--gamma, --hop-time, --pinsat, --threads, mode)
      *   Module 2 : Select scenario & derive start/goal, step, angle_step, clearWindows
      *   Module 3 : Define Quadrotor parameters & conservative MotionLimits
      *   Module 4 : Configure InsatPlanner options & SetFlightChecker
@@ -472,7 +511,6 @@ int main(int argc, char **argv)
     // Module 1: Parse command-line options.
     bool use_min_snap = true;
     bool repair = false;
-    bool optimize_times = false;
     bool hop_time = false;
     bool use_pinsat = false;
     int num_threads = 4;
@@ -486,8 +524,6 @@ int main(int argc, char **argv)
             use_min_snap = true;
         else if (arg == "--repair")
             repair = true;
-        else if (arg == "--optimize-times")
-            optimize_times = true;
         else if (arg == "--hop-time")
             hop_time = true;
         else if (arg == "--pinsat")
@@ -500,6 +536,84 @@ int main(int argc, char **argv)
                 return 1;
             }
             num_threads = std::max(1, std::atoi(argv[++i]));
+        }
+        else if (arg == "--config")
+        {
+            if (i + 1 >= argc)
+            {
+                std::cerr << "Expected a config file path after --config.\n";
+                return 1;
+            }
+            std::ifstream cfg(argv[++i]);
+            if (!cfg.is_open())
+            {
+                std::cerr << "Failed to open config file: " << argv[i] << "\n";
+                return 1;
+            }
+            auto trim = [](std::string s) {
+                const auto a = s.find_first_not_of(" \t\r\n");
+                if (a == std::string::npos) return std::string{};
+                const auto b = s.find_last_not_of(" \t\r\n");
+                return s.substr(a, b - a + 1);
+            };
+            auto parseBool = [](const std::string &v) {
+                return v == "1" || v == "true" || v == "yes" || v == "on";
+            };
+            std::string line;
+            while (std::getline(cfg, line))
+            {
+                const auto hash = line.find('#');
+                if (hash != std::string::npos) line = line.substr(0, hash);
+                const auto eq = line.find('=');
+                if (eq == std::string::npos) continue;
+                const std::string key = trim(line.substr(0, eq));
+                const std::string val = trim(line.substr(eq + 1));
+                if (key == "scenario")
+                    mode = (val.empty() || val == "default") ? "" : ("--" + val);
+                else if (key == "planner")
+                    use_pinsat = (val == "pinsat");
+                else if (key == "threads")
+                    num_threads = std::max(1, std::atoi(val.c_str()));
+                else if (key == "hop_time")
+                    hop_time = parseBool(val);
+                else if (key == "gamma")
+                    gamma = std::strtod(val.c_str(), nullptr);
+                else if (key == "start")
+                {
+                    std::istringstream iss(val);
+                    double x, y, z;
+                    if (iss >> x >> y >> z)
+                        CustomScene::instance().start_pos = Point(x, y, z);
+                }
+                else if (key == "goal")
+                {
+                    std::istringstream iss(val);
+                    double x, y, z;
+                    if (iss >> x >> y >> z)
+                        CustomScene::instance().goal_pos = Point(x, y, z);
+                }
+                else if (key == "bounds")
+                {
+                    std::istringstream iss(val);
+                    double x0, x1, y0, y1, z0, z1;
+                    if (iss >> x0 >> x1 >> y0 >> y1 >> z0 >> z1)
+                    {
+                        CustomScene::instance().lo = Point(x0, y0, z0);
+                        CustomScene::instance().hi = Point(x1, y1, z1);
+                    }
+                }
+                else if (key == "step")
+                    CustomScene::instance().step = std::max(0.5, std::strtod(val.c_str(), nullptr));
+                else if (key == "box")
+                {
+                    std::istringstream iss(val);
+                    double x0, y0, z0, x1, y1, z1;
+                    if (iss >> x0 >> y0 >> z0 >> x1 >> y1 >> z1)
+                        CustomScene::instance().boxes.push_back({Point(x0, y0, z0), Point(x1, y1, z1)});
+                }
+                else if (key == "repair")
+                    repair = parseBool(val);
+            }
         }
         else if (arg == "--gamma")
         {
@@ -526,6 +640,8 @@ int main(int argc, char **argv)
     }
 
     // Module 2: Select the scenario and derive its planning parameters.
+    const bool custom_scene = mode == "--custom";
+    CustomScene::instance().enabled = custom_scene;
     const bool cluttered = mode == "--cluttered";
     const bool oblique = mode == "--oblique";
     const bool yaw_mode = mode == "--yaw";
@@ -552,20 +668,23 @@ int main(int argc, char **argv)
                (!multiple || Window::clear(samples, flight, 2 * Window::spacing));
     };
     const bool attitude = has_window || yaw_mode || mode == "--attitude";
-    const Point scenario_start = oblique ? (oblique_center - 10.0 * oblique_normal) : start;
-    const Point goal = oblique ? (oblique_center + 10.0 * oblique_normal)
-                               : (cluttered ? Point(50, 10, 7)
-                                            : (course ? Point(60, 1, 4)
-                                                      : (window ? Point(multiple ? 3 * Window::spacing : 20, 0, 2) : Point(50, 20, 2))));
-    const double step = course ? 2 : (multiple ? Window::spacing : (single_window ? 10 : 5));
+    const Point scenario_start = custom_scene ? CustomScene::instance().start_pos
+                                              : (oblique ? (oblique_center - 10.0 * oblique_normal) : start);
+    const Point goal = custom_scene ? CustomScene::instance().goal_pos
+                                    : (oblique ? (oblique_center + 10.0 * oblique_normal)
+                                               : (cluttered ? Point(50, 10, 7)
+                                                            : (course ? Point(60, 1, 4)
+                                                                      : (window ? Point(multiple ? 3 * Window::spacing : 20, 0, 2) : Point(50, 20, 2)))));
+    const double step = custom_scene ? CustomScene::instance().step
+                                     : (course ? 2 : (multiple ? Window::spacing : (single_window ? 10 : 5)));
     const double angle_step = (cluttered ? 18 : (has_window ? 12 : 5)) * radians;
     const bool commands = attitude || use_min_snap || mode == "--flatness";
-    const bool timed = commands || mode == "--timed";
+    const bool timed = commands || mode == "--timed" || custom_scene;
     const bool valid_mode = mode.empty() || timed;
     if (!valid_mode || (repair && !multiple && !course) ||
-        (optimize_times && gamma <= 0) || (gamma > 0 && !attitude))
+        (gamma > 0 && !attitude && !custom_scene))
     {
-        std::cerr << "Usage: run_insat_nav_3d [--timed | --flatness | --attitude | --yaw | --oblique | --window | --windows | --course | --cluttered] [--min-snap] [--gamma positive_weight [--optimize-times]] [--repair]\n";
+        std::cerr << "Usage: run_insat_nav_3d [--config file] [--timed | --flatness | --attitude | --yaw | --oblique | --window | --windows | --course | --cluttered] [--gamma positive_weight] [--hop-time] [--pinsat [--threads N]]\n";
         return 1;
     }
     const double effective_gamma = (oblique && gamma <= 0) ? 10.0 : gamma;
@@ -578,8 +697,8 @@ int main(int argc, char **argv)
 
     // Module 4: Configure the planner and any scenario-specific flight checker.
     const double spacing = cluttered || oblique ? 0.02 : (window ? 0.01 : 0.5);
-    const double timeout_sec = optimize_times ? (cluttered ? 30.0 : 15.0) : (cluttered ? 15.0 : 5.0);
-    InsatPlanner planner({{"heuristic_weight", cluttered ? 3.0 : 2.0}, {"timeout", timeout_sec}, {"quintic", !use_min_snap}, {"min_snap", use_min_snap}, {"repair_prefix", repair}, {"time_weight", effective_gamma}, {"optimize_times", optimize_times}, {"hop_time", hop_time}, {"parallel_windows", multiple}, {"multi_attitude", course || cluttered}, {"shortcut_ancestors", cluttered}, {"flight_spacing", spacing}});
+    const double timeout_sec = cluttered ? 15.0 : 5.0;
+    InsatPlanner planner({{"heuristic_weight", cluttered ? 3.0 : 2.0}, {"timeout", timeout_sec}, {"quintic", !use_min_snap}, {"min_snap", use_min_snap}, {"repair_prefix", repair}, {"time_weight", effective_gamma}, {"hop_time", hop_time}, {"parallel_windows", multiple}, {"multi_attitude", course || cluttered}, {"shortcut_ancestors", cluttered}, {"flight_spacing", spacing}});
     if (has_window)
     {
         // Compare a level traversal against the narrow opening.
@@ -806,13 +925,6 @@ int main(int argc, char **argv)
                   << " | integrated squared jerk = " << flight.jerk_integral
                   << " | g(C) = " << flight.prefix_integral + effective_gamma * flight.prefix_duration
                   << " | J = " << stats.path_cost_ << std::endl;
-    if (optimize_times)
-    {
-        std::cerr << "Seed J = " << flight.seed_objective << " | segment durations (s) =";
-        for (double duration : flight.segment_times)
-            std::cerr << ' ' << duration;
-        std::cerr << std::endl;
-    }
     if (repair)
         std::cerr << "Parent prefix seed: " << (flight.repaired ? "accepted" : "cold fallback") << std::endl;
 

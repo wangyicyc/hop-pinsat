@@ -32,7 +32,6 @@ cmake --build build-2d --target run_insat_nav_3d run_insat_nav_2d -j4
 - `--pinsat --threads N` — Use multithreaded **PINSAT** (`N` worker threads, default `4`); omit for single-threaded **INSAT**
 - `--hop-time` — Use pure-Eigen **HOP** time allocation (replaces the `dist / (cruise ? 50 : 25)` baseline heuristic)
 - `--gamma <w>` — Positive time penalty weight in `J = snap_integral + gamma * T`
-- `--optimize-times` — Optional post-hoc log-duration direct search (requires `--gamma`)
 
 > `--min-snap` is the only backend (kept as a harmless compatibility flag).
 
@@ -53,6 +52,13 @@ cmake --build build-2d --target run_insat_nav_3d run_insat_nav_2d -j4
 ```
 
 ## Visualization
+The script runs `run_insat_nav_3d` internally, parses the CSV trajectory from `stdout`, and saves an offline PNG plot (`--pinsat` currently prints only a summary line without CSV, so use visualization with single-threaded `INSAT` flags).
+
+Arguments:
+- `--binary <path>`: Path to `run_insat_nav_3d` executable (default `./build-2d/run_insat_nav_3d`)
+- `-o / --output <path>`: Output PNG path (default `insat_quadrotor.png`)
+- `-- <mode_args>`: Flags passed directly to `run_insat_nav_3d`
+
 ```bash
 python3 -s scripts/viz_quadrotor_3d.py -o build-2d/plots/cluttered_min_snap.png -- --cluttered
 python3 -s scripts/viz_quadrotor_3d.py -o build-2d/plots/course_hop.png -- --course --gamma 100 --hop-time
