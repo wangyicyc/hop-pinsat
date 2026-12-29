@@ -131,8 +131,36 @@ namespace ps
             return table;
         }
 
+        // Cached per-segment HOP cost curve J(h) = J_LQR(h) + gamma * (h * dt).
+        // When a segment violates dynamics limits, we raise min_h and re-select the
+        // optimal horizon directly from the cached curve without recomputing matrices.
+        struct SegmentCurve
+        {
+            double dt = 0.05;
+            int min_h = 1;
+            int max_h = 120;
+            std::array<double, 120> costs{};
+
+            double pickBest(int lower_h, double min_duration = 0.1) const
+            {
+                const int lo = std::clamp(lower_h, min_h, max_h);
+                int best_h = lo;
+                double best_cost = std::numeric_limits<double>::infinity();
+                for (int h = lo; h <= max_h; ++h)
+                {
+                    const double c = costs[static_cast<size_t>(h - 1)];
+                    if (c < best_cost)
+                    {
+                        best_cost = c;
+                        best_h = h;
+                    }
+                }
+                return std::max(min_duration, best_h * dt);
+            }
+        };
+
         template <int Order>
-        inline double selectSegmentDurationImpl(
+        inline SegmentCurve buildSegmentCurveImpl(
             const Eigen::Vector3d &p0,
             const Eigen::Vector3d &p1,
             const Eigen::Vector3d &v0,
@@ -142,20 +170,24 @@ namespace ps
             double gamma,
             double min_duration)
         {
-            if ((p0 - p1).norm() < 1e-6 && (v0 - v1).norm() < 1e-6 && (a0 - a1).norm() < 1e-6)
-                return min_duration;
-
+            SegmentCurve out;
             const auto &table = getDefaultTable<Order>();
             const double dt = table.dt;
+            out.dt = dt;
             const double dist = (p0 - p1).norm();
-            const int min_h = std::max(1, static_cast<int>(std::ceil(min_duration / dt)));
+            out.min_h = std::max(1, static_cast<int>(std::ceil(min_duration / dt)));
             // Cap the search horizon using a realistic minimum cruise speed (~3.0 m/s)
             // so short lattice steps do not crawl and inflate g(C).
             const double dist_cap = std::max(min_duration + 0.3, dist / 3.0);
-            const int max_h = std::min(120, std::max(min_h + 1, static_cast<int>(std::ceil(dist_cap / dt))));
+            out.max_h = std::min(120, std::max(out.min_h + 1, static_cast<int>(std::ceil(dist_cap / dt))));
+            out.costs.fill(std::numeric_limits<double>::infinity());
 
-            // Use caller's gamma when provided; otherwise use a balanced default so
-            // time-optimal selection does not trivially pick max_horizon.
+            if (dist < 1e-6 && (v0 - v1).norm() < 1e-6 && (a0 - a1).norm() < 1e-6)
+            {
+                out.costs[static_cast<size_t>(out.min_h - 1)] = 0.0;
+                return out;
+            }
+
             const double time_weight = gamma > 0.0 ? gamma : (Order == 4 ? 100.0 : 10.0);
 
             std::array<VecN<Order>, 3> x0, xf;
@@ -177,9 +209,7 @@ namespace ps
                 }
             }
 
-            int best_h = min_h;
-            double best_cost = std::numeric_limits<double>::infinity();
-            for (int h = min_h; h <= max_h; ++h)
+            for (int h = out.min_h; h <= out.max_h; ++h)
             {
                 const size_t idx = static_cast<size_t>(h - 1);
                 const auto &P = table.P0[idx];
@@ -190,13 +220,25 @@ namespace ps
                     const VecN<Order> e0 = x0[axis] - Ai * xf[axis];
                     cost += 0.5 * e0.dot(P * e0);
                 }
-                if (cost < best_cost)
-                {
-                    best_cost = cost;
-                    best_h = h;
-                }
+                out.costs[idx] = cost;
             }
-            return std::max(min_duration, best_h * dt);
+            return out;
+        }
+
+        inline SegmentCurve buildSegmentCurve(
+            const Eigen::Vector3d &p0,
+            const Eigen::Vector3d &p1,
+            const Eigen::Vector3d &v0,
+            const Eigen::Vector3d &v1,
+            const Eigen::Vector3d &a0,
+            const Eigen::Vector3d &a1,
+            double gamma,
+            int order = 4,
+            double min_duration = 0.1)
+        {
+            if (order == 3)
+                return buildSegmentCurveImpl<3>(p0, p1, v0, v1, a0, a1, gamma, min_duration);
+            return buildSegmentCurveImpl<4>(p0, p1, v0, v1, a0, a1, gamma, min_duration);
         }
 
         // Select optimal duration T* for a single 3D segment using decoupled 1D HOP curves.
@@ -212,9 +254,68 @@ namespace ps
             int order = 4,
             double min_duration = 0.1)
         {
-            if (order == 3)
-                return selectSegmentDurationImpl<3>(p0, p1, v0, v1, a0, a1, gamma, min_duration);
-            return selectSegmentDurationImpl<4>(p0, p1, v0, v1, a0, a1, gamma, min_duration);
+            return buildSegmentCurve(p0, p1, v0, v1, a0, a1, gamma, order, min_duration)
+                .pickBest(1, min_duration);
+        }
+
+        // Build cached HOP cost curves for all adjacent pairs in `knots` (with tangent cruise prior).
+        inline std::vector<SegmentCurve> buildAllCurves(
+            const std::vector<Eigen::Vector3d> &knots,
+            const std::vector<bool> &fix_accel,
+            const std::vector<Eigen::Vector3d> &fixed_accel,
+            double gamma,
+            int order = 4,
+            double min_duration = 0.1,
+            const std::vector<Eigen::Vector3d> &knot_velocities = {})
+        {
+            const size_t n = knots.size();
+            std::vector<SegmentCurve> curves;
+            if (n < 2)
+                return curves;
+
+            std::vector<Eigen::Vector3d> vels(n, Eigen::Vector3d::Zero());
+            if (knot_velocities.size() == n)
+            {
+                vels = knot_velocities;
+            }
+            else
+            {
+                for (size_t i = 1; i + 1 < n; ++i)
+                {
+                    const Eigen::Vector3d seg_in = knots[i] - knots[i - 1];
+                    const Eigen::Vector3d seg_out = knots[i + 1] - knots[i];
+                    const double len_in = seg_in.norm();
+                    const double len_out = seg_out.norm();
+                    if (len_in < 1e-6 || len_out < 1e-6)
+                        continue;
+                    const Eigen::Vector3d d_in = seg_in / len_in;
+                    const Eigen::Vector3d d_out = seg_out / len_out;
+                    const double align = d_in.dot(d_out);
+                    if (align <= 0.0)
+                        continue;
+                    const Eigen::Vector3d tangent = d_in + d_out;
+                    const double t_norm = tangent.norm();
+                    if (t_norm < 1e-6)
+                        continue;
+                    const double seg_avg = 0.5 * (len_in + len_out);
+                    const double v_mag = std::clamp(seg_avg / 3.0, 2.0, 8.0) * align;
+                    vels[i] = (tangent / t_norm) * v_mag;
+                }
+            }
+
+            curves.reserve(n - 1);
+            for (size_t i = 0; i + 1 < n; ++i)
+            {
+                const Eigen::Vector3d a0 = (i < fix_accel.size() && fix_accel[i])
+                                               ? fixed_accel[i]
+                                               : Eigen::Vector3d::Zero();
+                const Eigen::Vector3d a1 = (i + 1 < fix_accel.size() && fix_accel[i + 1])
+                                               ? fixed_accel[i + 1]
+                                               : Eigen::Vector3d::Zero();
+                curves.push_back(buildSegmentCurve(
+                    knots[i], knots[i + 1], vels[i], vels[i + 1], a0, a1, gamma, order, min_duration));
+            }
+            return curves;
         }
 
         // Compute optimal initial durations for every adjacent pair in `knots`,

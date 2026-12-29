@@ -78,6 +78,7 @@ namespace ps
         double prefix_snap_ = 0.0;
         double prefix_duration_ = 0.0;
         bool solved_ = false;
+        std::vector<double> last_segment_stretch_;
 
         static double binom(int n, int k)
         {
@@ -643,6 +644,7 @@ namespace ps
                         if (!(limits->speed > 0 && limits->acceleration > 0 && limits->jerk > 0))
                             throw std::invalid_argument("Motion limits must be positive");
                         MotionLimits bounds{};
+                        last_segment_stretch_.assign(durations_.size(), 1.0);
                         // Layout of timing->samples (10 x total_cols): [t, vx, vy, vz, ax, ay, az, jx, jy, jz].
                         timing->samples.resize(10, total_cols);
                         Eigen::Index s_col = 0;
@@ -677,6 +679,10 @@ namespace ps
                             const double j_bound = seg_j + 0.5 * smax * dt;
                             const double a_bound = seg_a + 0.5 * j_bound * dt;
                             const double v_bound = seg_v + 0.5 * a_bound * dt;
+                            last_segment_stretch_[k] = std::max({1.0,
+                                                                 v_bound / limits->speed,
+                                                                 std::sqrt(a_bound / limits->acceleration),
+                                                                 std::cbrt(j_bound / limits->jerk)});
                             bounds.jerk = std::max(bounds.jerk, j_bound);
                             bounds.acceleration = std::max(bounds.acceleration, a_bound);
                             bounds.speed = std::max(bounds.speed, v_bound);
@@ -764,10 +770,57 @@ namespace ps
                 return sample(feasible, full, via, &limits, &timing);
             }
 
-            // 4. Iterative re-solve loop: scale nominal segment durations by `stretch` and re-solve
-            //    the QP with physical accelerations held fixed until no post-hoc time scaling is
-            //    needed (timing.stretch == 1.0). The 1.02 factor adds a small safety margin.
+            // 4. Iterative re-solve loop:
+            //    - HOP mode: adapt only the offending segment durations via per-segment feasibility factors
+            //      (keeps already-feasible cruise segments crisp instead of globally stretching all segments).
+            //    - BASE mode: uniformly scale nominal segment durations by `stretch`.
             double stretch = 1.0;
+            if constexpr (Dim == 3)
+            {
+                if (use_hop_time_)
+                {
+                    // Build each segment's HOP cost curve ONCE and reuse it when raising min_h.
+                    const auto curves = hop_time::buildAllCurves(
+                        knots_, fix_accel_, fixed_accel_, hop_gamma_, 4, 0.1);
+                    durations_.resize(curves.size());
+                    for (size_t k = 0; k < curves.size(); ++k)
+                        durations_[k] = curves[k].pickBest(1, 0.1);
+                    for (int attempt = 0; attempt < 14; ++attempt)
+                    {
+                        solved_ = false;
+                        if (!sample(feasible, full, via, &limits, &timing))
+                            return false;
+                        if (timing.stretch == 1.0)
+                        {
+                            timing.stretch = stretch;
+                            return true;
+                        }
+                        double max_seg = 1.0;
+                        bool raised = false;
+                        for (size_t k = 0; k < durations_.size(); ++k)
+                        {
+                            const double sf = (k < last_segment_stretch_.size()) ? last_segment_stretch_[k] : timing.stretch;
+                            if (sf > 1.0)
+                            {
+                                const double target_T = durations_[k] * sf * 1.02;
+                                const int next_min_h = static_cast<int>(std::ceil(target_T / curves[k].dt));
+                                if (next_min_h <= curves[k].max_h)
+                                    durations_[k] = curves[k].pickBest(next_min_h, 0.1);
+                                else
+                                    durations_[k] = target_T;
+                                max_seg = std::max(max_seg, sf * 1.02);
+                                raised = true;
+                            }
+                        }
+                        if (!raised)
+                            break;
+                        stretch *= max_seg;
+                        if (stretch > 30.0)
+                            return false;
+                    }
+                    return false;
+                }
+            }
             for (int attempt = 0; attempt < 14 && stretch <= 30.0; ++attempt)
             {
                 initDefaultDurations(stretch);
@@ -835,8 +888,9 @@ namespace ps
 
             const size_t n = knots_.size();
             const size_t p_segs = prefix_times.size();
-            // Build base tail durations once (HOP seeded with ancestor exit velocity, or heuristic).
+            // Build base tail durations once (caching HOP cost curves when enabled).
             std::vector<double> base_tail;
+            std::vector<hop_time::SegmentCurve> tail_curves;
             base_tail.reserve(n - 1 - p_segs);
             const Eigen::Vector3d anc_vel = (prefix_velocities.size() > p_segs)
                                                 ? prefix_velocities[p_segs]
@@ -850,14 +904,62 @@ namespace ps
                         const Eigen::Vector3d v0 = (i == p_segs) ? anc_vel : Eigen::Vector3d::Zero();
                         const Eigen::Vector3d a0 = fix_accel_[i] ? fixed_accel_[i] : Eigen::Vector3d::Zero();
                         const Eigen::Vector3d a1 = fix_accel_[i + 1] ? fixed_accel_[i + 1] : Eigen::Vector3d::Zero();
-                        base_tail.push_back(hop_time::selectSegmentDuration(
+                        tail_curves.push_back(hop_time::buildSegmentCurve(
                             knots_[i], knots_[i + 1], v0, Eigen::Vector3d::Zero(), a0, a1,
                             hop_gamma_, 4, 0.1));
+                        base_tail.push_back(tail_curves.back().pickBest(1, 0.1));
                         continue;
                     }
                 }
                 const double dist = (knots_[i + 1] - knots_[i]).norm();
                 base_tail.push_back(std::max(0.1, dist / 25.0));
+            }
+
+            if constexpr (Dim == 3)
+            {
+                if (use_hop_time_)
+                {
+                    durations_.resize(n - 1);
+                    for (size_t i = 0; i < p_segs; ++i)
+                        durations_[i] = prefix_times[i];
+                    for (size_t i = p_segs; i + 1 < n; ++i)
+                        durations_[i] = base_tail[i - p_segs];
+                    double max_scale = 1.0;
+                    for (int attempt = 0; attempt < 8 && max_scale <= 30.0; ++attempt)
+                    {
+                        solved_ = false;
+                        if (!sample(feasible, full, via, &limits, &timing))
+                            return false;
+                        if (timing.stretch == 1.0)
+                        {
+                            timing.stretch = max_scale;
+                            timing.repaired = true;
+                            return true;
+                        }
+                        double step_max = 1.0;
+                        for (size_t k = 0; k < durations_.size(); ++k)
+                        {
+                            const double sf = (k < last_segment_stretch_.size()) ? last_segment_stretch_[k] : timing.stretch;
+                            if (sf > 1.0)
+                            {
+                                const double target_T = durations_[k] * sf * 1.02;
+                                if (k >= p_segs)
+                                {
+                                    const auto &curve = tail_curves[k - p_segs];
+                                    const int next_min_h = static_cast<int>(std::ceil(target_T / curve.dt));
+                                    durations_[k] = (next_min_h <= curve.max_h) ? curve.pickBest(next_min_h, 0.1) : target_T;
+                                }
+                                else
+                                {
+                                    durations_[k] = target_T;
+                                }
+                                step_max = std::max(step_max, sf * 1.02);
+                            }
+                        }
+                        max_scale *= step_max;
+                    }
+                    return false;
+                }
             }
 
             double tail_stretch = 1.0;

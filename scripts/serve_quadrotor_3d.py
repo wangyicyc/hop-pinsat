@@ -857,7 +857,7 @@ async function openBenchmark(refresh) {
       makeBarChart('Runtime', items, 'ms', 'ms') +
       makeBarChart('Objective J (with T)', items, 'J', 'cost') +
       makeBarChart('Snap Integral (no T)', items, 'snap', 'snap') +
-      makeBarChart('Flight Duration T', items, 'T', 's');
+      makeBarChart('Flight Horizon T', items, 'T', 's');
     const f = (o, k, d = 1) => (o && o[k] != null) ? Number(o[k]).toFixed(d) : '-';
     body.innerHTML = items.map(it => {
       const spd = (it.base && it.hop && it.hop.ms > 0) ? (it.base.ms / it.hop.ms).toFixed(2) + '×' : '-';
