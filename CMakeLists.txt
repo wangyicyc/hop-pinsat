@@ -11,6 +11,10 @@ set(fmt_DIR /home/shield/mambaforge/lib/cmake/fmt)
 set(spdlog_DIR /usr/lib/x86_64-linux-gnu/cmake/spdlog)
 
 find_package(Eigen3 REQUIRED)
+find_package(PkgConfig QUIET)
+if(PkgConfig_FOUND)
+    pkg_check_modules(IPOPT QUIET ipopt)
+endif()
 
 add_executable(run_insat_nav_3d
     examples/insat/quadrotor_3d/run_insat_nav_3d.cpp
@@ -20,6 +24,16 @@ add_executable(run_insat_nav_3d
 target_include_directories(run_insat_nav_3d PRIVATE include)
 target_compile_definitions(run_insat_nav_3d PRIVATE INSAT_2D_ONLY)
 target_link_libraries(run_insat_nav_3d PRIVATE Eigen3::Eigen pthread)
+if(IPOPT_FOUND)
+    message(STATUS "IPOPT found: enabling joint/fixed-T NLP modes in run_insat_nav_3d")
+    target_compile_definitions(run_insat_nav_3d PRIVATE HAVE_IPOPT HAVE_CSTDDEF)
+    target_compile_options(run_insat_nav_3d PRIVATE ${IPOPT_CFLAGS_OTHER})
+    target_include_directories(run_insat_nav_3d PRIVATE ${IPOPT_INCLUDE_DIRS})
+    target_link_directories(run_insat_nav_3d PRIVATE ${IPOPT_LIBRARY_DIRS})
+    target_link_libraries(run_insat_nav_3d PRIVATE ${IPOPT_LIBRARIES})
+else()
+    message(STATUS "IPOPT not found: building run_insat_nav_3d without NLP baseline")
+endif()
 
 find_package(OpenCV REQUIRED)
 option(INSAT_2D_ONLY "Build the sampled 2D example without Drake or SBPL" OFF)

@@ -142,7 +142,7 @@ def _grab(pattern: str, text: str) -> str:
 def run_planner(binary: str, args: list[str], max_samples: int = 800) -> dict:
     """Run run_insat_nav_3d and return parsed summary + downsampled trajectory."""
     t0 = time.perf_counter()
-    proc = subprocess.run([binary, *args], capture_output=True, text=True)
+    proc = subprocess.run([binary, *args], capture_output=True, text=True, timeout=70)
     wall_ms = (time.perf_counter() - t0) * 1000.0
     summary_text = proc.stderr + "\n" + proc.stdout
     if proc.returncode != 0:
@@ -278,7 +278,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     <div class="card">
       <h2>Layers</h2>
-      <div class="row"><label><input type="checkbox" id="showBase" checked /><span class="swatch" style="background:var(--base)"></span>BASE (dist/25|50)</label></div>
+      <div class="row"><label><input type="checkbox" id="showBase" checked /><span class="swatch" style="background:var(--base)"></span>BASE (--ipopt-joint)</label></div>
       <div class="row"><label><input type="checkbox" id="showHop" checked /><span class="swatch" style="background:var(--hop)"></span>HOP (--hop-time)</label></div>
       <div class="row">
         <label>Drone follows</label>
@@ -1187,7 +1187,7 @@ requestAnimationFrame(render);
 def _run_summary(binary: str, args: list[str]) -> dict | None:
     """Run planner and return numeric summary metrics only (fast for benchmark charts)."""
     t0 = time.perf_counter()
-    proc = subprocess.run([binary, *args], capture_output=True, text=True)
+    proc = subprocess.run([binary, *args], capture_output=True, text=True, timeout=70)
     wall_ms = (time.perf_counter() - t0) * 1000.0
     if proc.returncode != 0:
         return None
@@ -1260,8 +1260,9 @@ def build_benchmark(binary: str, planner: str = "pinsat", threads: int = 8, refr
     extra_p = ["--pinsat", "--threads", str(threads)] if planner == "pinsat" else []
     items = []
     for cfg in discover_custom_scenes():
-        base_args = ["--config", cfg["path"], "--gamma", str(cfg["gamma"])] + extra_p
-        hop_args = base_args + ["--hop-time"]
+        common_args = ["--config", cfg["path"], "--gamma", str(cfg["gamma"])] + extra_p
+        base_args = common_args + ["--ipopt-joint", "--timeout", "60"]
+        hop_args = common_args + ["--hop-time"]
         items.append({
             "label": cfg["name"].replace("scene_", ""),
             "mode": "cfg:" + cfg["path"],
@@ -1278,21 +1279,22 @@ def build_payload(binary: str, mode: str, gamma: float, refresh: bool = False) -
     if mode.startswith("cfg:"):
         cfg_path = mode[4:]
         safe_mode = "cfg_" + Path(cfg_path).stem
-        base_args = ["--config", cfg_path, "--pinsat", "--threads", "8", "--dump-csv", "--gamma", str(gamma)]
+        common_args = ["--config", cfg_path, "--pinsat", "--threads", "8", "--dump-csv", "--gamma", str(gamma)]
     else:
         safe_mode = (mode or "default").lstrip("-")
-        base_args = ([mode] if mode else []) + (["--gamma", str(gamma)] if gamma > 0 else [])
-    cache_name = f"run_{safe_mode}_g{gamma:g}.json"
+        common_args = ([mode] if mode else []) + (["--gamma", str(gamma)] if gamma > 0 else [])
+    cache_name = f"run_{safe_mode}_g{gamma:g}_ipopt.json"
     if not refresh:
         cached = _read_cache(cache_name)
         if cached is not None:
             cached["cached"] = True
             return cached
-    hop_args = base_args + ["--hop-time"]
+    base_args = common_args + ["--ipopt-joint", "--timeout", "60"]
+    hop_args = common_args + ["--hop-time"]
     payload = {
         "mode": mode,
         "gamma": gamma,
-        "scene": build_scene(base_args),
+        "scene": build_scene(common_args),
         "base": run_planner(binary, base_args),
         "hop": run_planner(binary, hop_args),
         "cached": False,

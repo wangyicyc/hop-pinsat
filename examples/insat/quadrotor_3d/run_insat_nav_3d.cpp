@@ -516,14 +516,16 @@ namespace
         bool use_min_snap_ = false;
         bool use_hop_time_ = false;
         double hop_gamma_ = 0.0;
+        int ipopt_mode_ = 0;
         MotionLimits pinsat_limits_{};
         bool pinsat_configured_ = false;
 
-        void configurePinsat(bool use_min_snap, bool use_hop_time, double hop_gamma, const MotionLimits &limits)
+        void configurePinsat(bool use_min_snap, bool use_hop_time, double hop_gamma, const MotionLimits &limits, int ipopt_mode = 0)
         {
             use_min_snap_ = use_min_snap;
             use_hop_time_ = use_hop_time;
             hop_gamma_ = hop_gamma;
+            ipopt_mode_ = ipopt_mode;
             pinsat_limits_ = limits;
             pinsat_configured_ = true;
         }
@@ -559,6 +561,7 @@ namespace
             bool ok = false;
             MinSnapPath<3> path(knots, accels, knots.size() - 1, 0.5, false, yaws, false);
             path.setHopTimeAllocation(use_hop_time_, hop_gamma_);
+            path.setIpoptMode(ipopt_mode_);
             ok = path.sampleConstrained(Point::Zero(), feasible, full, via,
                                         pinsat_limits_, timing, 0.0);
             if (ok && full.cols() > 2)
@@ -614,7 +617,9 @@ int main(int argc, char **argv)
     bool hop_time = false;
     bool use_pinsat = false;
     bool dump_csv = false;
+    int ipopt_mode = 0; // 0: pure Eigen, 1: --ipopt-joint, 2: --ipopt-fixed
     int num_threads = 4;
+    double timeout_override = -1.0;
     double gamma = 0;
     std::string mode;
 
@@ -626,7 +631,30 @@ int main(int argc, char **argv)
         else if (arg == "--repair")
             repair = true;
         else if (arg == "--hop-time")
+        {
             hop_time = true;
+            ipopt_mode = 0;
+        }
+        else if (arg == "--ipopt" || arg == "--ipopt-joint")
+        {
+            if (!ipopt_opt::isAvailable())
+            {
+                std::cerr << "IPOPT support not compiled in. Install coinor-libipopt-dev and rebuild.\n";
+                return 1;
+            }
+            ipopt_mode = 1;
+            hop_time = false;
+        }
+        else if (arg == "--ipopt-fixed")
+        {
+            if (!ipopt_opt::isAvailable())
+            {
+                std::cerr << "IPOPT support not compiled in. Install coinor-libipopt-dev and rebuild.\n";
+                return 1;
+            }
+            ipopt_mode = 2;
+            hop_time = true;
+        }
         else if (arg == "--pinsat")
             use_pinsat = true;
         else if (arg == "--dump-csv")
@@ -641,6 +669,15 @@ int main(int argc, char **argv)
                 return 1;
             }
             num_threads = std::max(1, std::atoi(argv[++i]));
+        }
+        else if (arg == "--timeout")
+        {
+            if (i + 1 >= argc)
+            {
+                std::cerr << "Expected positive timeout in seconds.\n";
+                return 1;
+            }
+            timeout_override = std::strtod(argv[++i], nullptr);
         }
         else if (arg == "--config")
         {
@@ -821,6 +858,10 @@ int main(int argc, char **argv)
         std::cerr << "Usage: run_insat_nav_3d [--config file] [--timed | --flatness | --attitude | --yaw | --oblique | --window | --windows | --course | --cluttered] [--gamma positive_weight] [--hop-time] [--pinsat [--threads N]]\n";
         return 1;
     }
+    // When IPOPT is available, BASE (no --hop-time) defaults to true IPOPT joint NLP.
+    if (!hop_time && ipopt_mode == 0 && ipopt_opt::isAvailable())
+        ipopt_mode = 1;
+
     const double effective_gamma = (oblique && gamma <= 0) ? 10.0 : gamma;
 
     // Module 3: Define the example vehicle and its motion limits.
@@ -831,8 +872,8 @@ int main(int argc, char **argv)
 
     // Module 4: Configure the planner and any scenario-specific flight checker.
     const double spacing = cluttered || oblique ? 0.02 : (window ? 0.01 : 0.5);
-    const double timeout_sec = cluttered ? 15.0 : 5.0;
-    InsatPlanner planner({{"heuristic_weight", cluttered ? 3.0 : 2.0}, {"timeout", timeout_sec}, {"quintic", !use_min_snap}, {"min_snap", use_min_snap}, {"repair_prefix", repair}, {"time_weight", effective_gamma}, {"hop_time", hop_time}, {"parallel_windows", multiple}, {"multi_attitude", course || cluttered}, {"shortcut_ancestors", cluttered}, {"flight_spacing", spacing}});
+    const double timeout_sec = (timeout_override > 0.0) ? timeout_override : (cluttered ? 15.0 : 5.0);
+    InsatPlanner planner({{"heuristic_weight", cluttered ? 3.0 : 2.0}, {"timeout", timeout_sec}, {"quintic", !use_min_snap}, {"min_snap", use_min_snap}, {"repair_prefix", repair}, {"time_weight", effective_gamma}, {"hop_time", hop_time}, {"ipopt_mode", double(ipopt_mode)}, {"parallel_windows", multiple}, {"multi_attitude", course || cluttered}, {"shortcut_ancestors", cluttered}, {"flight_spacing", spacing}});
     if (has_window)
     {
         // Compare a level traversal against the narrow opening.
@@ -952,7 +993,7 @@ int main(int argc, char **argv)
         {
             auto *fa = dynamic_cast<FlightAction *>(a.get());
             if (fa)
-                fa->configurePinsat(use_min_snap, hop_time, effective_gamma, limits);
+                fa->configurePinsat(use_min_snap, hop_time, effective_gamma, limits, ipopt_mode);
             pinsat_actions.push_back(a);
         }
         PinsatPlanner pinsat({{"heuristic_weight", cluttered ? 3.0 : 2.0},
@@ -963,6 +1004,7 @@ int main(int argc, char **argv)
                               {"flight_mode", true},
                               {"min_snap", use_min_snap},
                               {"hop_time", hop_time},
+                              {"ipopt_mode", double(ipopt_mode)},
                               {"shortcut_ancestors", cluttered},
                               {"flight_spacing", spacing},
                               {"time_weight", effective_gamma}});
@@ -1013,7 +1055,7 @@ int main(int argc, char **argv)
         const double p_dur = p_timing.samples.cols() > 0 ? p_timing.samples(0, p_timing.samples.cols() - 1) : 0.0;
         const double p_obj = effective_gamma > 0 ? p_timing.objective(effective_gamma) : 0.0;
         std::cout << "PINSAT (" << num_threads << " threads, "
-                  << (use_min_snap ? "MinSnap" : "Quintic")
+                  << (ipopt_mode == 1 ? "IPOPT-Joint" : (ipopt_mode == 2 ? "HOP+IPOPT-Fixed" : "MinSnap"))
                   << (hop_time ? ", HOP" : ", BASE")
                   << ") | time = " << ms << " ms"
                   << " | expansions = " << p_stats.num_state_expansions_

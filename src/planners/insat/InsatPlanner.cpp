@@ -232,6 +232,8 @@ namespace ps
     const bool use_min_snap = it_snap != planner_params_.end() && it_snap->second > 0.0;
     const auto it_hop = planner_params_.find("hop_time");
     const bool use_hop = it_hop != planner_params_.end() && it_hop->second > 0.0;
+    const auto it_ipopt = planner_params_.find("ipopt_mode");
+    const int ipopt_mode = it_ipopt != planner_params_.end() ? static_cast<int>(it_ipopt->second) : 0;
     const auto it_spacing = planner_params_.find("flight_spacing");
     const double resolution = it_spacing != planner_params_.end() && it_spacing->second > 0.0
                                   ? it_spacing->second
@@ -304,6 +306,7 @@ namespace ps
         using Path3 = typename decltype(path_tag)::type;
         Path3 joint(positions, accelerations, candidate, resolution, true, yaws, true);
         joint.setHopTimeAllocation(use_hop, gamma);
+        joint.setIpoptMode(ipopt_mode);
 
         Eigen::Index via = 0;
         FlightTiming timing;
@@ -377,6 +380,7 @@ namespace ps
         yaws.resize(candidate + 1);
         Path3 partial(positions, accelerations, candidate, resolution, true, yaws, true);
         partial.setHopTimeAllocation(use_hop, gamma);
+        partial.setIpoptMode(ipopt_mode);
         MatDf pre_pts;
         FlightTiming pre_timing;
         if (partial.sampleConstrained(acceleration, feasible, pre_pts, via,
@@ -621,6 +625,7 @@ TrajType InsatPlanner::generateLookaheadPrefix(InsatStatePtrType state, InsatSta
                     Path3 joint(positions, accelerations, candidate, resolution,
                                 constrain_normal, yaws, parallel_cruise);
                     joint.setHopTimeAllocation(planner_params_["hop_time"] > 0.0, gamma);
+                    joint.setIpoptMode(planner_params_.count("ipopt_mode") ? static_cast<int>(planner_params_["ipopt_mode"]) : 0);
                     const auto savePrefix = [&]()
                     {
                         if (timing.segment_times.size() >= candidate)
@@ -678,6 +683,7 @@ TrajType InsatPlanner::generateLookaheadPrefix(InsatStatePtrType state, InsatSta
                         Path3 partial(positions, accelerations, candidate, resolution,
                                       constrain_normal, yaws, parallel_cruise);
                         partial.setHopTimeAllocation(planner_params_["hop_time"] > 0.0, gamma);
+                        partial.setIpoptMode(planner_params_.count("ipopt_mode") ? static_cast<int>(planner_params_["ipopt_mode"]) : 0);
                         FlightTiming partial_timing;
                         if (!partial.sampleConstrained(acceleration, feasible, prefix.disc_traj_, via,
                                                        flight_limits_.value(), partial_timing, next_yaw) ||

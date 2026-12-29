@@ -2,6 +2,7 @@
 
 #include <common/EigenTypes.h>
 #include <planners/insat/opt/HopTimeAllocator.hpp>
+#include <planners/insat/opt/IpoptMinSnap.hpp>
 #include <Eigen/Cholesky>
 #include <Eigen/Dense>
 #include <algorithm>
@@ -67,11 +68,14 @@ namespace ps
         bool constrain_normal_velocity_ = false;
         bool use_hop_time_ = false;
         double hop_gamma_ = 0.0;
+        int ipopt_mode_ = 0; // 0: pure Eigen, 1: IPOPT joint (z_p + T), 2: IPOPT fixed-T (HOP + IPOPT)
         Point start_velocity_ = Point::Zero();
         Point goal_velocity_ = Point::Zero();
 
         Eigen::VectorXd d0_;      // Fixed part of flattened [p_i, v_i, a_i, j_i] vector (size 4*Dim*n)
         Eigen::VectorXd delta_d_; // Optimal free part M * z_P^* (size 4*Dim*n)
+        Eigen::MatrixXd last_M_;  // Cached basis matrix M for IPOPT warm-start
+        Eigen::VectorXd last_zp_; // Cached free variables z_p^* for IPOPT warm-start
         std::vector<Coeffs> coeffs_;
         double snap_integral_ = 0.0;
         double jerk_integral_ = 0.0;
@@ -514,22 +518,26 @@ namespace ps
             H_full = 0.5 * (H_full + H_full.transpose());
 
             delta_d_ = Eigen::VectorXd::Zero(total_dofs);
+            last_M_.resize(total_dofs, col);
+            last_M_.setZero();
+            last_zp_.resize(col);
+            last_zp_.setZero();
             if (col > 0)
             {
-                Eigen::MatrixXd M = Eigen::MatrixXd::Zero(total_dofs, col);
                 for (const auto &t : basis)
-                    M(t.row, t.col) += t.value;
+                    last_M_(t.row, t.col) += t.value;
 
-                Eigen::MatrixXd R_pp = M.transpose() * H_full * M;
+                Eigen::MatrixXd R_pp = last_M_.transpose() * H_full * last_M_;
                 R_pp = 0.5 * (R_pp + R_pp.transpose());
-                const Eigen::VectorXd rhs = -M.transpose() * (H_full * d0_);
+                const Eigen::VectorXd rhs = -last_M_.transpose() * (H_full * d0_);
                 Eigen::LDLT<Eigen::MatrixXd> ldlt(R_pp);
                 if (ldlt.info() != Eigen::Success)
                     return false;
                 const Eigen::VectorXd z_p = ldlt.solve(rhs);
                 if (!z_p.allFinite())
                     return false;
-                delta_d_ = M * z_p;
+                last_zp_ = z_p;
+                delta_d_ = last_M_ * z_p;
             }
 
             std::vector<Eigen::Vector3d> dummy_vels;
@@ -736,6 +744,99 @@ namespace ps
             solved_ = false;
         }
 
+        // Select optional COIN-OR IPOPT NLP backend:
+        //   0 = pure-Eigen closed-form MinSnap QP (default)
+        //   1 = IPOPT joint NLP optimizing both z_p and segment durations T_k
+        //   2 = IPOPT fixed-T NLP optimizing z_p with HOP-allocated durations T_k
+        void setIpoptMode(int mode)
+        {
+            ipopt_mode_ = mode;
+            solved_ = false;
+        }
+
+        // Try refining the current warm-started MinSnap solution with IPOPT.
+        // Returns true if IPOPT produced a valid solution and updated coeffs_/durations_.
+        bool refineWithIpopt(const MotionLimits &limits)
+        {
+            if constexpr (Dim == 3)
+            {
+#ifdef HAVE_IPOPT
+                if (ipopt_mode_ <= 0 || !solved_ || durations_.empty())
+                    return false;
+                ipopt_opt::IpoptSolveConfig cfg;
+                cfg.optimize_time = (ipopt_mode_ == 1);
+                cfg.gamma = hop_gamma_;
+                cfg.v_max = limits.speed;
+                cfg.a_max = limits.acceleration;
+                cfg.j_max = limits.jerk;
+                const auto res = ipopt_opt::solveMinSnap(
+                    d0_, last_M_, last_zp_, durations_, normalizedSnapGram(), cfg);
+                if (!res.success || res.durations.size() != durations_.size())
+                    return false;
+                durations_ = res.durations;
+                last_zp_ = res.z_p;
+                if (last_M_.cols() > 0)
+                    delta_d_ = last_M_ * last_zp_;
+                else
+                    delta_d_ = Eigen::VectorXd::Zero(d0_.size());
+                std::vector<Eigen::Vector3d> dummy_vels;
+                buildCoeffs(1.0, coeffs_, snap_integral_, jerk_integral_,
+                            prefix_snap_, prefix_duration_, dummy_vels);
+                solved_ = true;
+                return true;
+#else
+                (void)limits;
+                return false;
+#endif
+            }
+            (void)limits;
+            return false;
+        }
+
+        // Closed-form global horizon refinement for J(alpha) = snap / alpha^7 + gamma * alpha * T.
+        // Setting dJ/dalpha = 0 gives alpha* = (7 * snap / (gamma * T))^(1/8).
+        // Accepts the refined trajectory only if collision-free, dynamically feasible, and strictly lower J.
+        template <typename Feasible>
+        void applyClosedFormHorizonScale(Feasible feasible, MatDf &full, Eigen::Index &via,
+                                         const MotionLimits &limits, FlightTiming &timing)
+        {
+            if (!use_hop_time_ || hop_gamma_ <= 0.0 || timing.snap_integral <= 0.0 || timing.samples.cols() == 0)
+                return;
+            const double T = timing.samples(0, timing.samples.cols() - 1);
+            if (T <= 1e-6)
+                return;
+            const double alpha = std::clamp(
+                std::pow((7.0 * timing.snap_integral) / (hop_gamma_ * T), 0.125), 0.25, 4.0);
+            if (std::abs(alpha - 1.0) < 0.03)
+                return;
+
+            const auto saved_durations = durations_;
+            const double saved_obj = timing.objective(hop_gamma_);
+            for (double &d : durations_)
+                d = std::max(0.1, d * alpha);
+            solved_ = false;
+
+            MatDf trial_full;
+            Eigen::Index trial_via = 0;
+            FlightTiming trial_timing;
+            if (sample(feasible, trial_full, trial_via, &limits, &trial_timing) &&
+                trial_timing.stretch == 1.0 &&
+                trial_timing.objective(hop_gamma_) < saved_obj)
+            {
+                trial_timing.stretch = timing.stretch;
+                trial_timing.repaired = timing.repaired;
+                full = std::move(trial_full);
+                via = trial_via;
+                timing = std::move(trial_timing);
+            }
+            else
+            {
+                durations_ = saved_durations;
+                solved_ = false;
+                solve();
+            }
+        }
+
         // Constrained solver that iterates durations until timing.stretch == 1 so prescribed
         // physical accelerations (roll/pitch/yaw attitudes) are never rotated by time scaling.
         template <typename Feasible>
@@ -763,11 +864,77 @@ namespace ps
 
             // 3. Fast path: if all waypoints are level (all target accelerations are zero),
             //    one solve + uniform time scaling inside sample() will keep all thrust directions vertical.
-            if (!any_accel)
+            if (!any_accel && ipopt_mode_ == 0)
             {
                 initDefaultDurations(1.0);
                 solved_ = false;
                 return sample(feasible, full, via, &limits, &timing);
+            }
+
+            // Optional COIN-OR IPOPT NLP mode (1: joint z_p + T, 2: fixed-T HOP + IPOPT).
+            if constexpr (Dim == 3)
+            {
+                if (ipopt_mode_ == 1)
+                {
+                    // Start joint NLP from a physically sensible duration guess (v_avg ~ 5 m/s)
+                    // instead of dist/25 (which has huge snap ~ 1/T^7).
+                    durations_.clear();
+                    durations_.reserve(knots_.size() - 1);
+                    for (size_t k = 0; k + 1 < knots_.size(); ++k)
+                        durations_.push_back(std::max(0.2, (knots_[k + 1] - knots_[k]).norm() / 5.0));
+                    solved_ = false;
+                    if (!solve())
+                        return false;
+                    if (!refineWithIpopt(limits))
+                        return false;
+                    return sample(feasible, full, via, &limits, &timing, true);
+                }
+                if (ipopt_mode_ == 2)
+                {
+                    // Fixed-T mode: allocate durations with HOP, raise min_h if needed, then solve z_p with IPOPT.
+                    const auto curves = hop_time::buildAllCurves(
+                        knots_, fix_accel_, fixed_accel_, hop_gamma_, 4, 0.1);
+                    durations_.resize(curves.size());
+                    for (size_t k = 0; k < curves.size(); ++k)
+                        durations_[k] = curves[k].pickBest(1, 0.1);
+                    double stretch = 1.0;
+                    for (int attempt = 0; attempt < 6; ++attempt)
+                    {
+                        solved_ = false;
+                        if (!solve())
+                            return false;
+                        if (refineWithIpopt(limits) && sample(feasible, full, via, &limits, &timing, true))
+                        {
+                            timing.stretch = stretch;
+                            return true;
+                        }
+                        if (!sample(feasible, full, via, &limits, &timing))
+                            return false;
+                        if (timing.stretch == 1.0)
+                        {
+                            timing.stretch = stretch;
+                            return true;
+                        }
+                        double max_seg = 1.0;
+                        bool raised = false;
+                        for (size_t k = 0; k < durations_.size(); ++k)
+                        {
+                            const double sf = (k < last_segment_stretch_.size()) ? last_segment_stretch_[k] : timing.stretch;
+                            if (sf > 1.0)
+                            {
+                                const double target_T = durations_[k] * sf * 1.02;
+                                const int next_min_h = static_cast<int>(std::ceil(target_T / curves[k].dt));
+                                durations_[k] = (next_min_h <= curves[k].max_h) ? curves[k].pickBest(next_min_h, 0.1) : target_T;
+                                max_seg = std::max(max_seg, sf * 1.02);
+                                raised = true;
+                            }
+                        }
+                        if (!raised)
+                            break;
+                        stretch *= max_seg;
+                    }
+                    return false;
+                }
             }
 
             // 4. Iterative re-solve loop:
@@ -793,6 +960,7 @@ namespace ps
                         if (timing.stretch == 1.0)
                         {
                             timing.stretch = stretch;
+                            applyClosedFormHorizonScale(feasible, full, via, limits, timing);
                             return true;
                         }
                         double max_seg = 1.0;
@@ -874,7 +1042,7 @@ namespace ps
                                        Eigen::Index &via, const MotionLimits &limits,
                                        FlightTiming &timing, double yaw = 0.0)
         {
-            if (prefix_times.empty() || prefix_times.size() >= knots_.size())
+            if (ipopt_mode_ > 0 || prefix_times.empty() || prefix_times.size() >= knots_.size())
                 return sampleConstrained(acceleration, feasible, full, via, limits, timing, yaw);
             if (acceleration.norm() > limits.acceleration)
                 return false;
@@ -934,6 +1102,7 @@ namespace ps
                         {
                             timing.stretch = max_scale;
                             timing.repaired = true;
+                            applyClosedFormHorizonScale(feasible, full, via, limits, timing);
                             return true;
                         }
                         double step_max = 1.0;
