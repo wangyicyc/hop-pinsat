@@ -30,6 +30,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+import yaml
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -37,66 +38,45 @@ CONFIGS_DIR = REPO_ROOT / "configs" / "scenes"
 
 
 def _parse_cfg(path: Path) -> dict:
-    """Parse a .cfg file for custom scene boxes/cylinders/windows metadata."""
+    """Parse a .yaml scene file for boxes/cylinders/windows metadata."""
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     info = {
         "name": path.stem,
         "path": str(path),
-        "scenario": "",
-        "gamma": 100.0,
+        "gamma": float(raw.get("gamma", 100.0)),
         "boxes": [],
         "cylinders": [],
         "windows": [],
     }
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        line = raw.split("#", 1)[0].strip()
-        if "=" not in line:
-            continue
-        key, val = [x.strip() for x in line.split("=", 1)]
-        if key == "scenario":
-            info["scenario"] = val
-        elif key == "gamma":
-            try:
-                info["gamma"] = float(val)
-            except ValueError:
-                pass
-        elif key == "box":
-            nums = [float(v) for v in val.split()]
-            if len(nums) >= 6:
-                r = nums[6] if len(nums) >= 7 else 0.0
-                p = nums[7] if len(nums) >= 8 else 0.0
-                y = nums[8] if len(nums) >= 9 else 0.0
-                info["boxes"].append({"lo": nums[:3], "hi": nums[3:6], "rpy_deg": [r, p, y], "color": [0.32, 0.56, 0.78, 0.42]})
-        elif key == "cylinder":
-            nums = [float(v) for v in val.split()]
-            if len(nums) == 5:
-                info["cylinders"].append({
-                    "x": nums[0], "y": nums[1], "z0": nums[2], "z1": nums[3], "r": nums[4],
-                    "color": [0.92, 0.62, 0.20, 0.62],
-                })
-        elif key == "window":
-            nums = [float(v) for v in val.split()]
-            if len(nums) >= 3:
-                hw = nums[3] if len(nums) >= 4 else 0.6
-                hh = nums[4] if len(nums) >= 5 else 0.6
-                yaw_deg = nums[5] if len(nums) >= 6 else 0.0
-                pitch_deg = nums[6] if len(nums) >= 7 else 0.0
-                roll_deg = nums[7] if len(nums) >= 8 else 0.0
-                info["windows"].append({
-                    "center": nums[:3], "half_w": hw, "half_h": hh,
-                    "yaw_deg": yaw_deg, "pitch_deg": pitch_deg, "roll_deg": roll_deg,
-                })
+    for b in raw.get("boxes") or []:
+        rpy = b.get("rpy_deg") or [0.0, 0.0, 0.0]
+        info["boxes"].append({
+            "lo": [float(v) for v in b["lo"]],
+            "hi": [float(v) for v in b["hi"]],
+            "rpy_deg": [float(v) for v in rpy],
+            "color": [0.32, 0.56, 0.78, 0.42],
+        })
+    for c in raw.get("cylinders") or []:
+        info["cylinders"].append({
+            "x": float(c["x"]), "y": float(c["y"]),
+            "z0": float(c["z0"]), "z1": float(c["z1"]), "r": float(c["r"]),
+            "color": [0.92, 0.62, 0.20, 0.62],
+        })
+    for w in raw.get("windows") or []:
+        hs = w.get("half_size") or [0.6, 0.6]
+        rpy = w.get("rpy_deg") or [0.0, 0.0, 0.0]
+        info["windows"].append({
+            "center": [float(v) for v in w["center"]],
+            "half_w": float(hs[0]), "half_h": float(hs[1]),
+            "roll_deg": float(rpy[0]), "pitch_deg": float(rpy[1]), "yaw_deg": float(rpy[2]),
+        })
     return info
 
 
 def discover_custom_scenes() -> list[dict]:
     if not CONFIGS_DIR.is_dir():
         return []
-    out = []
-    for p in sorted(CONFIGS_DIR.glob("*.cfg")):
-        cfg = _parse_cfg(p)
-        if cfg["scenario"] == "custom":
-            out.append(cfg)
-    return out
+    return [_parse_cfg(p) for p in sorted(CONFIGS_DIR.glob("*.yaml"))]
 
 
 def build_scene(mode_args: list[str]) -> dict:
@@ -1306,7 +1286,7 @@ def build_payload(binary: str, mode: str, gamma: float, refresh: bool = False) -
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Serve zero-dependency WebGL2 3D viewer for hop-pinsat.")
-    parser.add_argument("--binary", default="./build-2d/run_insat_nav_3d")
+    parser.add_argument("--binary", default="./build/run_insat_nav_3d")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8100)
     parser.add_argument("mode_args", nargs=argparse.REMAINDER,
@@ -1358,33 +1338,45 @@ def main() -> None:
             name = re.sub(r"[^a-zA-Z0-9_-]+", "_", req.get("name", "my_scene")).strip("_") or "my_scene"
             gamma = float(req.get("gamma", 100) or 100)
             step = float(req.get("step", 4) or 4)
-            lines = [
-                f"# Custom scene created in browser: {name}",
-                "scenario = custom",
-                "planner = pinsat",
-                "threads = 8",
-                "hop_time = false",
-                f"gamma = {gamma:g}",
-                f"start = {req.get('start', '0 0 2')}",
-                f"goal = {req.get('goal', '50 10 6')}",
-                f"bounds = {req.get('bounds', '-2 55 -10 18 0 16')}",
-                f"step = {step:g}",
-            ]
+            doc = {
+                "planner": "pinsat",
+                "threads": 8,
+                "hop_time": False,
+                "gamma": gamma,
+                "start": [float(v) for v in str(req.get("start", "0 0 2")).split()],
+                "goal": [float(v) for v in str(req.get("goal", "50 10 6")).split()],
+                "bounds": [float(v) for v in str(req.get("bounds", "-2 55 -10 18 0 16")).split()],
+                "step": step,
+                "boxes": [],
+                "cylinders": [],
+                "windows": [],
+            }
             for b in req.get("boxes", []):
                 nums = [float(v) for v in str(b).split()]
                 if len(nums) >= 6:
-                    lines.append("box = " + " ".join(f"{v:g}" for v in nums[:9]))
+                    item = {"lo": nums[:3], "hi": nums[3:6]}
+                    if len(nums) >= 9 and any(abs(a) > 1e-9 for a in nums[6:9]):
+                        item["rpy_deg"] = nums[6:9]
+                    doc["boxes"].append(item)
             for c in req.get("cylinders", []):
                 nums = [float(v) for v in str(c).split()]
                 if len(nums) == 5:
-                    lines.append("cylinder = " + " ".join(f"{v:g}" for v in nums))
+                    doc["cylinders"].append({"x": nums[0], "y": nums[1], "z0": nums[2], "z1": nums[3], "r": nums[4]})
             for w in req.get("windows", []):
                 nums = [float(v) for v in str(w).split()]
                 if len(nums) >= 3:
-                    lines.append("window = " + " ".join(f"{v:g}" for v in nums[:8]))
+                    hw = nums[3] if len(nums) >= 4 else 0.6
+                    hh = nums[4] if len(nums) >= 5 else 0.6
+                    y_d = nums[5] if len(nums) >= 6 else 0.0
+                    p_d = nums[6] if len(nums) >= 7 else 0.0
+                    r_d = nums[7] if len(nums) >= 8 else 0.0
+                    item = {"center": nums[:3], "half_size": [hw, hh]}
+                    if any(abs(a) > 1e-9 for a in (r_d, p_d, y_d)):
+                        item["rpy_deg"] = [r_d, p_d, y_d]
+                    doc["windows"].append(item)
             CONFIGS_DIR.mkdir(parents=True, exist_ok=True)
-            cfg_path = CONFIGS_DIR / f"{name}.cfg"
-            cfg_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            cfg_path = CONFIGS_DIR / f"{name}.yaml"
+            cfg_path.write_text(f"# Custom scene created in browser: {name}\n" + yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
             mode = "cfg:" + str(cfg_path)
             payload = build_payload(args.binary, mode, gamma, refresh=True)
             payload["name"] = name

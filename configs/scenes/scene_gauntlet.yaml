@@ -1,0 +1,24 @@
+# 3D 穿越障碍赛（Gauntlet）：3 个不同姿态倾斜窗口 + 4 根交错圆柱 + 2 个斜置横梁 OBB
+planner: pinsat
+threads: 8
+hop_time: false
+gamma: 100
+start: [0, 0, 3]
+goal: [56, 8, 7]
+bounds: [-2, 60, -10, 18, 0, 16]
+step: 4
+
+boxes:
+  - {lo: [20, -4, 8.5], hi: [23, 12, 10.5], rpy_deg: [0, 15, 20]}
+  - {lo: [35, -2, 1.5], hi: [38, 14, 3.5], rpy_deg: [10, -12, -18]}
+
+cylinders:
+  - {x: 8, y: -2, z0: 0, z1: 12, r: 1.8}
+  - {x: 10, y: 5, z0: 0, z1: 12, r: 1.8}
+  - {x: 26, y: 2, z0: 0, z1: 14, r: 2}
+  - {x: 42, y: 10, z0: 0, z1: 14, r: 1.8}
+
+windows:
+  - {center: [16, 4, 3], half_size: [1.2, 1.2]}
+  - {center: [32, 4, 7], half_size: [1.2, 1.2], rpy_deg: [0, 8, 15]}
+  - {center: [48, 8, 7], half_size: [1.2, 1.2], rpy_deg: [0, -6, -12]}

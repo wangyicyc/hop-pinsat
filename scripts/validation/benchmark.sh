@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-BIN="${REPO_ROOT}/build-2d/run_insat_nav_3d"
+BIN="${REPO_ROOT}/build/run_insat_nav_3d"
 THREADS="${THREADS:-8}"
 GAMMA="${GAMMA:-100}"
 
@@ -18,7 +18,7 @@ SCENES=(
 )
 
 for s in "${SCENES[@]}"; do
-  cfg="${REPO_ROOT}/configs/scenes/${s}.cfg"
+  cfg="${REPO_ROOT}/configs/scenes/${s}.yaml"
   echo "=== ${s} ==="
   "${BIN}" --config "${cfg}" --pinsat --threads "${THREADS}" --gamma "${GAMMA}" || true
   "${BIN}" --config "${cfg}" --pinsat --threads "${THREADS}" --gamma "${GAMMA}" --hop-time || true

@@ -1,0 +1,18 @@
+# 多窗 + 圆柱混合复杂场景示例（可任意增减 window 和 cylinder 数量）
+planner: pinsat
+threads: 8
+hop_time: false
+gamma: 100
+start: [0, 0, 3]
+goal: [52, 8, 5]
+bounds: [-2, 56, -10, 18, 0, 16]
+step: 4
+
+cylinders:
+  - {x: 10, y: 1, z0: 0, z1: 12, r: 1.8}
+  - {x: 26, y: 6, z0: 0, z1: 14, r: 2}
+  - {x: 42, y: 5, z0: 0, z1: 12, r: 1.8}
+
+windows:
+  - {center: [18, 4, 4], half_size: [1, 1]}
+  - {center: [34, 6, 5], half_size: [1, 1], rpy_deg: [0, 0, 15]}

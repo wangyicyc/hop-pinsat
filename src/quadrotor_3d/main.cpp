@@ -9,6 +9,7 @@
 #include <iostream>
 #include <iomanip>
 #include <sstream>
+#include <yaml-cpp/yaml.h>
 
 namespace
 {
@@ -234,8 +235,8 @@ namespace
             const double cy = std::cos(yaw), sy = std::sin(yaw);
             Eigen::Matrix3d R;
             R << cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr,
-                 sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr,
-                 -sp,     cp * sr,                cp * cr;
+                sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr,
+                -sp, cp * sr, cp * cr;
             return R;
         }
 
@@ -257,7 +258,7 @@ namespace
             double half_w, half_h, yaw_rad, pitch_rad = 0.0, roll_rad = 0.0;
         };
 
-        bool enabled = false;
+        bool enabled = true;
         Point start_pos{0.0, 0.0, 2.0};
         Point goal_pos{40.0, 10.0, 6.0};
         Point lo{-5.0, -10.0, 0.0};
@@ -294,10 +295,12 @@ namespace
             {
                 double tz0 = (c.z0 - Window::thickness - a.z()) / dz;
                 double tz1 = (c.z1 + Window::thickness - a.z()) / dz;
-                if (tz0 > tz1) std::swap(tz0, tz1);
+                if (tz0 > tz1)
+                    std::swap(tz0, tz1);
                 t0 = std::max(t0, tz0);
                 t1 = std::min(t1, tz1);
-                if (t0 > t1) return false;
+                if (t0 > t1)
+                    return false;
             }
             const double ax = a.x() - c.x, ay = a.y() - c.y;
             const double dx = b.x() - a.x(), dy = b.y() - a.y();
@@ -382,51 +385,20 @@ namespace
 
     class FlightAction final : public InsatAction
     {
-        // --- 1. Action delta applied to the current state ---
-        Point offset_;      // 3D position step (m): next_pos = curr_pos + offset_.
-        int roll_index_;    // Discrete roll index in {-1, 0, +1}; successor roll = roll_index_ * angle_step_ (5D/6D only).
-        int pitch_index_;   // Discrete pitch index in {-1, 0, +1}; successor pitch = pitch_index_ * angle_step_ (5D/6D only).
-        int yaw_index_;     // Discrete yaw index in {-1, 0, +1}; only checked to forbid nonzero yaw at goal_ (6D only).
-        double angle_step_; // Angular resolution (rad) per roll/pitch index step.
-        double yaw_value_;  // Explicit yaw angle (rad) written into successor state[5] (6D --oblique only).
-
-        // --- 2. Scenario flags controlling bounds & collision checks ---
-        bool window_;    // If true, skips the default x in [23, 27] wall check (used by all window modes).
-        bool course_;    // --course: enables grid-pose pre-checks at misaligned windows (x=20, 40).
-        bool oblique_;   // --oblique: checks rotated dividing wall via clearObliqueWallSegment().
-        bool cluttered_; // --cluttered: uses ClutteredCourse corridor bounds and 3D boxes + wall check.
-
-        // --- 3. Fixed scenario geometry ---
-        Point goal_;                           // Goal position (m); enforces level attitude at goal and distinguishes --windows (x=45).
-        Point oblique_center_{10.0, 0.0, 2.0}; // Center (m) of the rotated wall opening (--oblique only).
-        double oblique_yaw_ = 0.0;             // Normal direction yaw (rad) of the rotated wall about world z (--oblique only).
+        Point offset_; // 3D position step (m): next_pos = curr_pos + offset_.
 
         bool validPoint(const Point &p) const
         {
-            if (CustomScene::instance().enabled)
-                return CustomScene::instance().inBounds(p);
-            return cluttered_ ? ClutteredCourse::inCorridor(p) : inBounds(p);
+            return CustomScene::instance().inBounds(p);
         }
 
         bool validSegment(const Point &a, const Point &b) const
         {
-            if (CustomScene::instance().enabled)
-                return CustomScene::instance().clearSegment(a, b);
-            if (cluttered_)
-                return ClutteredCourse::clearSegment3D(a, b);
-            if (oblique_)
-                return clearObliqueWallSegment(a, b, oblique_center_, oblique_yaw_);
-            return window_ || clearSegment(a, b);
+            return CustomScene::instance().clearSegment(a, b);
         }
 
     public:
-        FlightAction(Point offset, int roll, int pitch, bool window, Point goal, double angle,
-                     bool course = false, bool oblique = false, int yaw_index = 0, double yaw_value = 0.0,
-                     bool cluttered = false, double oblique_yaw = 0.0)
-            : InsatAction("flight"), offset_(offset), roll_index_(roll), pitch_index_(pitch),
-              yaw_index_(yaw_index), window_(window), course_(course), oblique_(oblique),
-              cluttered_(cluttered), goal_(goal), angle_step_(angle), yaw_value_(yaw_value),
-              oblique_yaw_(oblique_yaw) {}
+        explicit FlightAction(Point offset) : InsatAction("flight"), offset_(offset) {}
 
         bool CheckPreconditions(const StateVarsType &state) override
         {
@@ -439,40 +411,7 @@ namespace
             const Point next = from + offset_;
             if (!validPoint(next) || !validSegment(from, next))
                 return {false, {}};
-            auto candidate = coordinates(next);
-            if (state.size() >= 5)
-            {
-                if (next == goal_ && (roll_index_ || pitch_index_ || yaw_index_))
-                    return {false, {}};
-                candidate.push_back(roll_index_ * angle_step_);
-                candidate.push_back(pitch_index_ * angle_step_);
-                if (state.size() == 6)
-                    candidate.push_back(yaw_value_);
-            }
-            // Note: oblique_ and cluttered_ use zero angle hardcoding here; invalid roll/pitch/yaw
-            // poses at narrow windows are eliminated purely by continuous-time ellipsoid collision checks.
-            if (course_)
-            {
-                const bool first_w = next.x() == 20;
-                const bool second_w = next.x() == 40;
-                if (first_w && (std::abs(next.y()) + Window::extent(std::sin(candidate[3])) >= Window::half_width ||
-                                std::abs(next.z() - 2) >= Window::half_height))
-                    return {false, {}};
-                if (second_w && (std::abs(next.y() - 1) + Window::extent(std::sin(candidate[3])) >= Window::half_width ||
-                                 std::abs(next.z() - 4) >= Window::half_height))
-                    return {false, {}};
-            }
-            else if (!oblique_ && !cluttered_)
-            {
-                const bool at_window = goal_.x() == 3 * Window::spacing
-                                           ? next.x() == Window::spacing || next.x() == 2 * Window::spacing
-                                           : next.x() == Window::x;
-                if (window_ && at_window &&
-                    (std::abs(next.y()) + Window::extent(std::sin(candidate[3])) >= Window::half_width ||
-                     std::abs(next.z() - 2) >= Window::half_height))
-                    return {false, {}};
-            }
-            return {true, {{candidate, offset_.norm()}}};
+            return {true, {{coordinates(next), offset_.norm()}}};
         }
 
         bool isFeasible(MatDf &samples, int) const override
@@ -513,19 +452,15 @@ namespace
             return length;
         }
 
-        bool use_min_snap_ = false;
         bool use_hop_time_ = false;
         double hop_gamma_ = 0.0;
-        int ipopt_mode_ = 0;
         MotionLimits pinsat_limits_{};
         bool pinsat_configured_ = false;
 
-        void configurePinsat(bool use_min_snap, bool use_hop_time, double hop_gamma, const MotionLimits &limits, int ipopt_mode = 0)
+        void configurePinsat(bool use_hop_time, double hop_gamma, const MotionLimits &limits)
         {
-            use_min_snap_ = use_min_snap;
             use_hop_time_ = use_hop_time;
             hop_gamma_ = hop_gamma;
-            ipopt_mode_ = ipopt_mode;
             pinsat_limits_ = limits;
             pinsat_configured_ = true;
         }
@@ -554,14 +489,14 @@ namespace
                 accels.assign(2, Point::Zero());
                 yaws.assign(2, 0.0);
             }
-            auto feasible = [this](MatDf &pts) { return isFeasible(pts, 0); };
+            auto feasible = [this](MatDf &pts)
+            { return isFeasible(pts, 0); };
             MatDf full;
             Eigen::Index via = 0;
             FlightTiming timing;
             bool ok = false;
             MinSnapPath<3> path(knots, accels, knots.size() - 1, 0.5, false, yaws, false);
             path.setHopTimeAllocation(use_hop_time_, hop_gamma_);
-            path.setIpoptMode(ipopt_mode_);
             ok = path.sampleConstrained(Point::Zero(), feasible, full, via,
                                         pinsat_limits_, timing, 0.0);
             if (ok && full.cols() > 2)
@@ -591,6 +526,164 @@ namespace
             throw std::logic_error("Use lookahead");
         }
     };
+
+    struct CliOptions
+    {
+        bool hop_time = false;
+        bool use_pinsat = false;
+        bool dump_csv = false;
+        bool loaded_config = false;
+        int num_threads = 4;
+        double timeout_override = -1.0;
+        double gamma = 0.0;
+    };
+
+    // Load planner flags and scene geometry from a YAML file via yaml-cpp.
+    bool loadConfigFile(const char *path, CliOptions &opts, CustomScene &scene)
+    {
+        try
+        {
+            const YAML::Node cfg = YAML::LoadFile(path);
+            if (cfg["planner"])
+                opts.use_pinsat = (cfg["planner"].as<std::string>() == "pinsat");
+            if (cfg["threads"])
+                opts.num_threads = std::max(1, cfg["threads"].as<int>());
+            if (cfg["hop_time"])
+                opts.hop_time = cfg["hop_time"].as<bool>();
+            if (cfg["gamma"])
+                opts.gamma = cfg["gamma"].as<double>();
+            if (cfg["step"])
+                scene.step = std::max(0.5, cfg["step"].as<double>());
+            if (const auto n = cfg["start"]; n && n.size() == 3)
+                scene.start_pos = Point(n[0].as<double>(), n[1].as<double>(), n[2].as<double>());
+            if (const auto n = cfg["goal"]; n && n.size() == 3)
+                scene.goal_pos = Point(n[0].as<double>(), n[1].as<double>(), n[2].as<double>());
+            if (const auto n = cfg["bounds"]; n && n.size() == 6)
+            {
+                scene.lo = Point(n[0].as<double>(), n[2].as<double>(), n[4].as<double>());
+                scene.hi = Point(n[1].as<double>(), n[3].as<double>(), n[5].as<double>());
+            }
+            if (const auto boxes = cfg["boxes"])
+            {
+                for (const auto &b : boxes)
+                {
+                    const auto lo = b["lo"];
+                    const auto hi = b["hi"];
+                    CustomScene::OBB obb;
+                    obb.local = {Point(lo[0].as<double>(), lo[1].as<double>(), lo[2].as<double>()),
+                                 Point(hi[0].as<double>(), hi[1].as<double>(), hi[2].as<double>())};
+                    obb.center = 0.5 * (obb.local.lo + obb.local.hi);
+                    if (const auto rpy = b["rpy_deg"]; rpy && rpy.size() == 3)
+                    {
+                        const double r = rpy[0].as<double>(), p = rpy[1].as<double>(), y = rpy[2].as<double>();
+                        obb.rotated = (std::abs(r) > 1e-9 || std::abs(p) > 1e-9 || std::abs(y) > 1e-9);
+                        if (obb.rotated)
+                            obb.R = CustomScene::rpyMatrix(r * radians, p * radians, y * radians);
+                    }
+                    scene.boxes.push_back(obb);
+                }
+            }
+            if (const auto cyls = cfg["cylinders"])
+            {
+                for (const auto &c : cyls)
+                    scene.cylinders.push_back({c["x"].as<double>(), c["y"].as<double>(),
+                                               c["z0"].as<double>(), c["z1"].as<double>(),
+                                               c["r"].as<double>()});
+            }
+            if (const auto wins = cfg["windows"])
+            {
+                for (const auto &w : wins)
+                {
+                    const auto c = w["center"];
+                    const auto hs = w["half_size"];
+                    const double hw = (hs && hs.size() == 2) ? hs[0].as<double>() : 0.6;
+                    const double hh = (hs && hs.size() == 2) ? hs[1].as<double>() : 0.6;
+                    double r = 0.0, p = 0.0, y = 0.0;
+                    if (const auto rpy = w["rpy_deg"]; rpy && rpy.size() == 3)
+                    {
+                        r = rpy[0].as<double>();
+                        p = rpy[1].as<double>();
+                        y = rpy[2].as<double>();
+                    }
+                    scene.windows.push_back(
+                        {Point(c[0].as<double>(), c[1].as<double>(), c[2].as<double>()),
+                         hw, hh, y * radians, p * radians, r * radians});
+                }
+            }
+            return true;
+        }
+        catch (const std::exception &e)
+        {
+            std::cerr << "Failed to parse YAML config " << path << ": " << e.what() << "\n";
+            return false;
+        }
+    }
+
+    bool parseCliOptions(int argc, char **argv, CliOptions &opts)
+    {
+        for (int i = 1; i < argc; ++i)
+        {
+            const std::string arg = argv[i];
+            if (arg == "--hop-time")
+                opts.hop_time = true;
+            else if (arg == "--pinsat")
+                opts.use_pinsat = true;
+            else if (arg == "--dump-csv")
+                opts.dump_csv = true;
+            else if (arg == "--insat")
+                opts.use_pinsat = false;
+            else if (arg == "--threads")
+            {
+                if (i + 1 >= argc)
+                {
+                    std::cerr << "Expected positive integer thread count.\n";
+                    return false;
+                }
+                opts.num_threads = std::max(1, std::atoi(argv[++i]));
+            }
+            else if (arg == "--timeout")
+            {
+                if (i + 1 >= argc)
+                {
+                    std::cerr << "Expected positive timeout in seconds.\n";
+                    return false;
+                }
+                opts.timeout_override = std::strtod(argv[++i], nullptr);
+            }
+            else if (arg == "--config")
+            {
+                if (i + 1 >= argc)
+                {
+                    std::cerr << "Expected a config file path after --config.\n";
+                    return false;
+                }
+                if (!loadConfigFile(argv[++i], opts, CustomScene::instance()))
+                    return false;
+                opts.loaded_config = true;
+            }
+            else if (arg == "--gamma")
+            {
+                if (i + 1 >= argc)
+                {
+                    std::cerr << "Expected a finite positive time weight.\n";
+                    return false;
+                }
+                char *end = nullptr;
+                opts.gamma = std::strtod(argv[++i], &end);
+                if (*end || !std::isfinite(opts.gamma) || opts.gamma <= 0)
+                {
+                    std::cerr << "Expected a finite positive time weight.\n";
+                    return false;
+                }
+            }
+            else
+            {
+                std::cerr << "Unknown argument: " << arg << "\n";
+                return false;
+            }
+        }
+        return true;
+    }
 }
 
 int main(int argc, char **argv)
@@ -611,449 +704,92 @@ int main(int argc, char **argv)
      *   Module 10: Emit CSV (position, optional time derivatives & control commands)
      */
 
-    // Module 1: Parse command-line options.
-    bool use_min_snap = true;
-    bool repair = false;
-    bool hop_time = false;
-    bool use_pinsat = false;
-    bool dump_csv = false;
-    int ipopt_mode = 0; // 0: pure Eigen, 1: --ipopt-joint, 2: --ipopt-fixed
-    int num_threads = 4;
-    double timeout_override = -1.0;
-    double gamma = 0;
-    std::string mode;
+    // Module 1: Parse CLI flags and load --config <scene.yaml> into CustomScene::instance().
+    CliOptions opts;
+    if (!parseCliOptions(argc, argv, opts))
+        return 1;
+    const bool hop_time = opts.hop_time;
+    const bool use_pinsat = opts.use_pinsat;
+    const bool dump_csv = opts.dump_csv;
+    const bool loaded_config = opts.loaded_config;
+    const int num_threads = opts.num_threads;
+    const double timeout_override = opts.timeout_override;
+    const double gamma = opts.gamma;
 
-    for (int i = 1; i < argc; ++i)
+    // Module 2: Validate scene config and read planning parameters.
+    if (!loaded_config)
     {
-        const std::string arg = argv[i];
-        if (arg == "--min-snap")
-            use_min_snap = true;
-        else if (arg == "--repair")
-            repair = true;
-        else if (arg == "--hop-time")
-        {
-            hop_time = true;
-            ipopt_mode = 0;
-        }
-        else if (arg == "--ipopt" || arg == "--ipopt-joint")
-        {
-            if (!ipopt_opt::isAvailable())
-            {
-                std::cerr << "IPOPT support not compiled in. Install coinor-libipopt-dev and rebuild.\n";
-                return 1;
-            }
-            ipopt_mode = 1;
-            hop_time = false;
-        }
-        else if (arg == "--ipopt-fixed")
-        {
-            if (!ipopt_opt::isAvailable())
-            {
-                std::cerr << "IPOPT support not compiled in. Install coinor-libipopt-dev and rebuild.\n";
-                return 1;
-            }
-            ipopt_mode = 2;
-            hop_time = true;
-        }
-        else if (arg == "--nlopt" || arg == "--nlopt-joint")
-        {
-            if (!nlopt_opt::isAvailable())
-            {
-                std::cerr << "NLopt support not compiled in. Install libnlopt-cxx-dev and rebuild.\n";
-                return 1;
-            }
-            ipopt_mode = 3;
-            hop_time = false;
-        }
-        else if (arg == "--nlopt-fixed")
-        {
-            if (!nlopt_opt::isAvailable())
-            {
-                std::cerr << "NLopt support not compiled in. Install libnlopt-cxx-dev and rebuild.\n";
-                return 1;
-            }
-            ipopt_mode = 4;
-            hop_time = true;
-        }
-        else if (arg == "--pinsat")
-            use_pinsat = true;
-        else if (arg == "--dump-csv")
-            dump_csv = true;
-        else if (arg == "--insat")
-            use_pinsat = false;
-        else if (arg == "--threads")
-        {
-            if (i + 1 >= argc)
-            {
-                std::cerr << "Expected positive integer thread count.\n";
-                return 1;
-            }
-            num_threads = std::max(1, std::atoi(argv[++i]));
-        }
-        else if (arg == "--timeout")
-        {
-            if (i + 1 >= argc)
-            {
-                std::cerr << "Expected positive timeout in seconds.\n";
-                return 1;
-            }
-            timeout_override = std::strtod(argv[++i], nullptr);
-        }
-        else if (arg == "--config")
-        {
-            if (i + 1 >= argc)
-            {
-                std::cerr << "Expected a config file path after --config.\n";
-                return 1;
-            }
-            std::ifstream cfg(argv[++i]);
-            if (!cfg.is_open())
-            {
-                std::cerr << "Failed to open config file: " << argv[i] << "\n";
-                return 1;
-            }
-            auto trim = [](std::string s) {
-                const auto a = s.find_first_not_of(" \t\r\n");
-                if (a == std::string::npos) return std::string{};
-                const auto b = s.find_last_not_of(" \t\r\n");
-                return s.substr(a, b - a + 1);
-            };
-            auto parseBool = [](const std::string &v) {
-                return v == "1" || v == "true" || v == "yes" || v == "on";
-            };
-            std::string line;
-            while (std::getline(cfg, line))
-            {
-                const auto hash = line.find('#');
-                if (hash != std::string::npos) line = line.substr(0, hash);
-                const auto eq = line.find('=');
-                if (eq == std::string::npos) continue;
-                const std::string key = trim(line.substr(0, eq));
-                const std::string val = trim(line.substr(eq + 1));
-                if (key == "scenario")
-                    mode = (val.empty() || val == "default") ? "" : ("--" + val);
-                else if (key == "planner")
-                    use_pinsat = (val == "pinsat");
-                else if (key == "threads")
-                    num_threads = std::max(1, std::atoi(val.c_str()));
-                else if (key == "hop_time")
-                    hop_time = parseBool(val);
-                else if (key == "gamma")
-                    gamma = std::strtod(val.c_str(), nullptr);
-                else if (key == "start")
-                {
-                    std::istringstream iss(val);
-                    double x, y, z;
-                    if (iss >> x >> y >> z)
-                        CustomScene::instance().start_pos = Point(x, y, z);
-                }
-                else if (key == "goal")
-                {
-                    std::istringstream iss(val);
-                    double x, y, z;
-                    if (iss >> x >> y >> z)
-                        CustomScene::instance().goal_pos = Point(x, y, z);
-                }
-                else if (key == "bounds")
-                {
-                    std::istringstream iss(val);
-                    double x0, x1, y0, y1, z0, z1;
-                    if (iss >> x0 >> x1 >> y0 >> y1 >> z0 >> z1)
-                    {
-                        CustomScene::instance().lo = Point(x0, y0, z0);
-                        CustomScene::instance().hi = Point(x1, y1, z1);
-                    }
-                }
-                else if (key == "step")
-                    CustomScene::instance().step = std::max(0.5, std::strtod(val.c_str(), nullptr));
-                else if (key == "box")
-                {
-                    std::istringstream iss(val);
-                    double x0, y0, z0, x1, y1, z1, roll_d = 0.0, pitch_d = 0.0, yaw_d = 0.0;
-                    if (iss >> x0 >> y0 >> z0 >> x1 >> y1 >> z1)
-                    {
-                        CustomScene::OBB obb;
-                        obb.local = {Point(x0, y0, z0), Point(x1, y1, z1)};
-                        obb.center = 0.5 * (obb.local.lo + obb.local.hi);
-                        if (iss >> roll_d >> pitch_d >> yaw_d)
-                        {
-                            obb.rotated = (std::abs(roll_d) > 1e-9 || std::abs(pitch_d) > 1e-9 || std::abs(yaw_d) > 1e-9);
-                            if (obb.rotated)
-                                obb.R = CustomScene::rpyMatrix(roll_d * radians, pitch_d * radians, yaw_d * radians);
-                        }
-                        CustomScene::instance().boxes.push_back(obb);
-                    }
-                }
-                else if (key == "cylinder")
-                {
-                    std::istringstream iss(val);
-                    double x, y, z0, z1, r;
-                    if (iss >> x >> y >> z0 >> z1 >> r)
-                        CustomScene::instance().cylinders.push_back({x, y, z0, z1, r});
-                }
-                else if (key == "window")
-                {
-                    std::istringstream iss(val);
-                    double x, y, z, hw = 0.6, hh = 0.6, yaw_d = 0.0, pitch_d = 0.0, roll_d = 0.0;
-                    if (iss >> x >> y >> z)
-                    {
-                        iss >> hw >> hh >> yaw_d >> pitch_d >> roll_d;
-                        CustomScene::instance().windows.push_back(
-                            {Point(x, y, z), hw, hh, yaw_d * radians, pitch_d * radians, roll_d * radians});
-                    }
-                }
-                else if (key == "repair")
-                    repair = parseBool(val);
-            }
-        }
-        else if (arg == "--gamma")
-        {
-            if (i + 1 >= argc)
-            {
-                std::cerr << "Expected a finite positive time weight.\n";
-                return 1;
-            }
-            char *end = nullptr;
-            gamma = std::strtod(argv[++i], &end);
-            if (*end || !std::isfinite(gamma) || gamma <= 0)
-            {
-                std::cerr << "Expected a finite positive time weight.\n";
-                return 1;
-            }
-        }
-        else if (mode.empty())
-            mode = arg;
-        else
-        {
-            mode = "INVALID";
-            break;
-        }
-    }
-
-    // Module 2: Select the scenario and derive its planning parameters.
-    const bool custom_scene = mode == "--custom";
-    CustomScene::instance().enabled = custom_scene;
-    const bool cluttered = mode == "--cluttered";
-    const bool oblique = mode == "--oblique";
-    const bool yaw_mode = mode == "--yaw";
-    const bool course = mode == "--course";
-    const bool multiple = mode == "--windows";
-    const bool single_window = mode == "--window";
-    const bool window = cluttered || course || multiple || single_window;
-    const bool has_window = window || oblique;
-    const double oblique_yaw = 30.0 * radians;
-    const Point oblique_normal(std::cos(oblique_yaw), std::sin(oblique_yaw), 0.0);
-    const Point oblique_center(10.0, 0.0, 2.0);
-    const auto clearWindows = [multiple, course, cluttered, oblique, oblique_center, oblique_yaw](
-                                  const MatDf &samples, const FlightTiming &flight)
-    {
-        if (oblique)
-            return Window::clearOblique(samples, flight, oblique_center, oblique_yaw);
-        if (cluttered)
-            return Window::clear(samples, flight, ClutteredCourse::wall_x,
-                                 ClutteredCourse::win_y, ClutteredCourse::win_z);
-        if (course)
-            return Window::clear(samples, flight, 20, 0, 2) &&
-                   Window::clear(samples, flight, 40, 1, 4);
-        return Window::clear(samples, flight, multiple ? Window::spacing : Window::x) &&
-               (!multiple || Window::clear(samples, flight, 2 * Window::spacing));
-    };
-    const bool attitude = has_window || yaw_mode || mode == "--attitude";
-    const Point scenario_start = custom_scene ? CustomScene::instance().start_pos
-                                              : (oblique ? (oblique_center - 10.0 * oblique_normal) : start);
-    const Point goal = custom_scene ? CustomScene::instance().goal_pos
-                                    : (oblique ? (oblique_center + 10.0 * oblique_normal)
-                                               : (cluttered ? Point(50, 10, 7)
-                                                            : (course ? Point(60, 1, 4)
-                                                                      : (window ? Point(multiple ? 3 * Window::spacing : 20, 0, 2) : Point(50, 20, 2)))));
-    const double step = custom_scene ? CustomScene::instance().step
-                                     : (course ? 2 : (multiple ? Window::spacing : (single_window ? 10 : 5)));
-    const double angle_step = (cluttered ? 18 : (has_window ? 12 : 5)) * radians;
-    const bool commands = attitude || use_min_snap || mode == "--flatness";
-    const bool timed = commands || mode == "--timed" || custom_scene;
-    const bool valid_mode = mode.empty() || timed;
-    if (!valid_mode || (repair && !multiple && !course) ||
-        (gamma > 0 && !attitude && !custom_scene))
-    {
-        std::cerr << "Usage: run_insat_nav_3d [--config file] [--timed | --flatness | --attitude | --yaw | --oblique | --window | --windows | --course | --cluttered] [--gamma positive_weight] [--hop-time] [--pinsat [--threads N]]\n";
+        std::cerr << "Usage: run_insat_nav_3d --config <scene.yaml> [--gamma positive_weight] [--hop-time] [--pinsat [--threads N]] [--timeout sec] [--dump-csv]\n";
         return 1;
     }
-    // Default BASE (no --hop-time / no --ipopt / no --nlopt) uses the exact INSAT 2021 Eq. (10)
-    // pure-Eigen baseline: outer gradient descent on segment durations T_i + inner closed-form QP.
-    const double effective_gamma = (oblique && gamma <= 0) ? 10.0 : gamma;
+    // Read start, goal, and grid step from the global CustomScene singleton populated by loadConfigFile().
+    const Point scenario_start = CustomScene::instance().start_pos;
+    const Point goal = CustomScene::instance().goal_pos;
+    const double step = CustomScene::instance().step;
 
-    // Module 3: Define the example vehicle and its motion limits.
-    // Illustrative Euclidean norm limits in m/s, m/s^2 and m/s^3.
-    // Example vehicle: kg, N, N, radians and rad/s.
+    // Module 3: Define the vehicle and its motion limits (m/s, m/s^2, m/s^3).
+    // Vehicle parameters: mass (kg), min/max thrust (N), max tilt (rad), max rate (rad/s).
     const Quadrotor vehicle{1.0, 2.0, 18.0, std::acos(-1.0) / 6, 2.0};
     const MotionLimits limits = vehicle.constrain({10, 6, 20});
 
-    // Module 4: Configure the planner and any scenario-specific flight checker.
-    const double spacing = cluttered || oblique ? 0.02 : (window ? 0.01 : 0.5);
-    const double timeout_sec = (timeout_override > 0.0) ? timeout_override : (cluttered ? 15.0 : 5.0);
-    InsatPlanner planner({{"heuristic_weight", cluttered ? 3.0 : 2.0}, {"timeout", timeout_sec}, {"quintic", !use_min_snap}, {"min_snap", use_min_snap}, {"repair_prefix", repair}, {"time_weight", effective_gamma}, {"hop_time", hop_time}, {"ipopt_mode", double(ipopt_mode)}, {"parallel_windows", multiple}, {"multi_attitude", course || cluttered}, {"shortcut_ancestors", cluttered}, {"flight_spacing", spacing}});
-    if (has_window)
-    {
-        // Compare a level traversal against the narrow opening.
-        MatDf straight(3, 2);
-        if (cluttered)
-            straight << Point(25, 10, 7), goal;
-        else
-            straight << scenario_start, goal;
-        FlightTiming level;
-        level.samples.setZero(10, 2);
-        level.samples(0, 1) = 2;
-        if (clearWindows(straight, level))
-            return 6;
-        std::cerr << (oblique ? "Oblique level traversal blocked: body width "
-                              : "Level traversal blocked: body width ")
-                  << 2 * Window::radius << " m, opening " << 2 * Window::half_width << " m"
-                  << (oblique ? " (yaw_w = 30 deg)" : "") << std::endl;
-        planner.SetFlightChecker(clearWindows);
-    }
+    // Module 4: Planner parameters.
+    // Sampling step (m) for collision/dynamics checks (min 32 samples/segment).
+    const double spacing = 0.5;
+    // Max search time (s); CLI --timeout overrides the 5.0 s default.
+    const double timeout_sec = (timeout_override > 0.0) ? timeout_override : 5.0;
 
-    // Module 5: Build the available actions for the selected scenario.
+    // Module 5: Build the 26-connected 3D spatial action set.
     std::vector<ActionPtrType> actions;
-    const int range = attitude ? 1 : 0;
-    if (oblique)
-    {
-        // 6D (x, y, z, roll, pitch, yaw) search with zero hardcoded angle pruning;
-        // invalid poses at the rotated window are eliminated by continuous-time ellipsoid checks.
-        for (int roll = -1; roll <= 1; ++roll)
-            for (int pitch = -1; pitch <= 1; ++pitch)
-                for (int yi = -1; yi <= 1; ++yi)
-                    actions.push_back(std::make_shared<FlightAction>(
-                        10.0 * oblique_normal, roll, pitch, true, goal, angle_step,
-                        false, true, yi, yi * oblique_yaw, false, oblique_yaw));
-    }
-    else if (course)
-    {
+    for (int x = -1; x <= 1; ++x)
         for (int y = -1; y <= 1; ++y)
             for (int z = -1; z <= 1; ++z)
-                for (int roll = -range; roll <= range; ++roll)
-                    for (int pitch = -range; pitch <= range; ++pitch)
-                        actions.push_back(std::make_shared<FlightAction>(
-                            Point(20, y, 2 * z), roll, pitch,
-                            window, goal, angle_step, course));
-    }
-    else if (cluttered)
-    {
-        // Full 26-connected 3D spatial grid + forward roll search, zero coordinate hardcoding.
-        for (int x = -1; x <= 1; ++x)
-            for (int y = -1; y <= 1; ++y)
-                for (int z = -1; z <= 1; ++z)
-                    if (x || y || z)
-                        for (int roll = (x > 0 ? -1 : 0); roll <= (x > 0 ? 1 : 0); ++roll)
-                            actions.push_back(std::make_shared<FlightAction>(
-                                step * Point(x, y, z), roll, 0,
-                                true, goal, angle_step, false, false, 0, 0.0, true));
-    }
-    else
-    {
-        for (int x = -1; x <= 1; ++x)
-            for (int y = -1; y <= 1; ++y)
-                for (int z = -1; z <= 1; ++z)
-                    if (x || y || z)
-                        for (int roll = -range; roll <= range; ++roll)
-                            for (int pitch = -range; pitch <= range; ++pitch)
-                                actions.push_back(std::make_shared<FlightAction>(step * Point(x, y, z), roll, pitch,
-                                                                                 window, goal, angle_step, course));
-    }
+                if (x || y || z)
+                    // Register one discrete move from the 26-neighbor grid:
+                    // displacement = step * (x, y, z) m (x, y, z in {-1, 0, +1}).
+                    // Search calls GetSuccessor() to add this offset
+                    // to the current position and check CustomScene bounds + obstacle collisions.
+                    actions.push_back(std::make_shared<FlightAction>(step * Point(x, y, z)));
 
     // Module 6: Configure state/edge identity, heuristic, and search endpoints.
-    planner.SetFlightLimits(limits);
-    planner.SetActions(actions);
-    planner.SetStateMapKeyGenerator([angle_step, oblique, scenario_start, oblique_normal, oblique_yaw](
-                                        const StateVarsType &s)
-                                    {
-        if (oblique)
-        {
-            const size_t xi = size_t(std::lround((position(s) - scenario_start).dot(oblique_normal) / 10.0) + 2);
-            const size_t ri = size_t(1 + std::lround(s[3] / angle_step));
-            const size_t pi = size_t(1 + std::lround(s[4] / angle_step));
-            const size_t yi = size_t(1 + std::lround(s[5] / oblique_yaw));
-            return ((xi * 3 + ri) * 3 + pi) * 3 + yi;
-        }
+    auto stateKey = [](const StateVarsType &s)
+    {
         // Collision-free 7-bit lattice coordinate packing across [-16, 111].
-        size_t key = (size_t(std::lround(s[0]) + 16) << 14) |
-                     (size_t(std::lround(s[1]) + 16) << 7) |
-                     size_t(std::lround(s[2]));
-        for (size_t i = 3; i < s.size(); ++i)
-            key = 3 * key + size_t(1 + std::lround(s[i] / angle_step));
-        return key; });
-    planner.SetEdgeKeyGenerator([](const EdgePtrType &edge)
-                                { return edge->edge_id_; });
+        return (size_t(std::lround(s[0]) + 16) << 14) |
+               (size_t(std::lround(s[1]) + 16) << 7) |
+               size_t(std::lround(s[2]));
+    };
+    auto edgeKey = [](const EdgePtrType &edge)
+    { return edge->edge_id_; };
     // The time term alone is bounded below by gamma * distance / maximum speed.
-    planner.SetHeuristicGenerator([goal, effective_gamma, limits](const StateVarsType &s)
-                                  {
+    auto heuristic = [goal, gamma, limits](const StateVarsType &s)
+    {
         const double distance = (goal - position(s)).norm();
-        return effective_gamma > 0 ? effective_gamma * distance / limits.speed : distance; });
-    auto initial = coordinates(scenario_start);
-    auto target = coordinates(goal);
-    if (oblique)
-    {
-        initial.resize(6, 0);
-        target.resize(6, 0);
-    }
-    else if (attitude && !yaw_mode)
-    {
-        initial.resize(5, 0);
-        target.resize(5, 0);
-    }
-    planner.SetStartState(initial);
-    planner.SetLookaheadGoal(target);
+        return gamma > 0 ? gamma * distance / limits.speed : distance;
+    };
+    const auto initial = coordinates(scenario_start);
+    const auto target = coordinates(goal);
 
     if (use_pinsat)
     {
-        std::vector<ActionPtrType> pinsat_actions;
-        pinsat_actions.reserve(actions.size());
         for (auto &a : actions)
-        {
-            auto *fa = dynamic_cast<FlightAction *>(a.get());
-            if (fa)
-                fa->configurePinsat(use_min_snap, hop_time, effective_gamma, limits, ipopt_mode);
-            pinsat_actions.push_back(a);
-        }
-        PinsatPlanner pinsat({{"heuristic_weight", cluttered ? 3.0 : 2.0},
+            if (auto *fa = dynamic_cast<FlightAction *>(a.get()))
+                fa->configurePinsat(hop_time, gamma, limits);
+        PinsatPlanner pinsat({{"heuristic_weight", 2.0},
                               {"timeout", timeout_sec},
                               {"num_threads", num_threads},
                               {"smart_opt", false},
                               {"adaptive_opt", false},
                               {"flight_mode", true},
-                              {"min_snap", use_min_snap},
+                              {"min_snap", true},
                               {"hop_time", hop_time},
-                              {"ipopt_mode", double(ipopt_mode)},
-                              {"shortcut_ancestors", cluttered},
                               {"flight_spacing", spacing},
-                              {"time_weight", effective_gamma}});
+                              {"time_weight", gamma}});
         pinsat.SetFlightLimits(limits);
-        if (window)
-            pinsat.SetFlightChecker(clearWindows);
         pinsat.SetLookaheadGoal(target);
-        pinsat.SetActions(pinsat_actions);
-        pinsat.SetStateMapKeyGenerator([angle_step, oblique, scenario_start, oblique_normal, oblique_yaw](
-                                           const StateVarsType &s)
-                                       {
-            if (oblique)
-            {
-                const size_t xi = size_t(std::lround((position(s) - scenario_start).dot(oblique_normal) / 10.0) + 2);
-                const size_t ri = size_t(1 + std::lround(s[3] / angle_step));
-                const size_t pi = size_t(1 + std::lround(s[4] / angle_step));
-                const size_t yi = size_t(1 + std::lround(s[5] / oblique_yaw));
-                return ((xi * 3 + ri) * 3 + pi) * 3 + yi;
-            }
-            size_t key = (size_t(std::lround(s[0]) + 16) << 14) |
-                         (size_t(std::lround(s[1]) + 16) << 7) |
-                         size_t(std::lround(s[2]));
-            for (size_t i = 3; i < s.size(); ++i)
-                key = 3 * key + size_t(1 + std::lround(s[i] / angle_step));
-            return key; });
-        pinsat.SetEdgeKeyGenerator([](const EdgePtrType &edge)
-                                   { return edge->edge_id_; });
-        pinsat.SetHeuristicGenerator([goal, effective_gamma, limits](const StateVarsType &s)
-                                     {
-            const double distance = (goal - position(s)).norm();
-            return effective_gamma > 0 ? effective_gamma * distance / limits.speed : distance; });
+        pinsat.SetActions(actions);
+        pinsat.SetStateMapKeyGenerator(stateKey);
+        pinsat.SetEdgeKeyGenerator(edgeKey);
+        pinsat.SetHeuristicGenerator(heuristic);
         pinsat.SetStartState(initial);
         pinsat.SetGoalChecker([goal](const StateVarsType &s)
                               { return (position(s) - goal).norm() < 0.5; });
@@ -1071,12 +807,8 @@ int main(int argc, char **argv)
         const auto &p_timing = pinsat.GetFlightTiming();
         const double p_len = std::dynamic_pointer_cast<FlightAction>(actions.front())->getCost(p_traj, 0);
         const double p_dur = p_timing.samples.cols() > 0 ? p_timing.samples(0, p_timing.samples.cols() - 1) : 0.0;
-        const double p_obj = effective_gamma > 0 ? p_timing.objective(effective_gamma) : 0.0;
-        std::cout << "PINSAT (" << num_threads << " threads, "
-                  << (ipopt_mode == 1 ? "IPOPT-Joint"
-                      : (ipopt_mode == 2 ? "HOP+IPOPT-Fixed"
-                         : (ipopt_mode == 3 ? "NLopt-SLSQP-Joint"
-                            : (ipopt_mode == 4 ? "HOP+NLopt-Fixed" : "MinJerk"))))
+        const double p_obj = gamma > 0 ? p_timing.objective(gamma) : 0.0;
+        std::cout << "PINSAT (" << num_threads << " threads, MinJerk"
                   << (hop_time ? ", HOP" : ", BASE-GradDesc")
                   << ") | time = " << ms << " ms"
                   << " | expansions = " << p_stats.num_state_expansions_
@@ -1108,7 +840,20 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    // Module 7: Run INSAT and validate the returned geometric and timed trajectory.
+    // Module 7: Configure and run single-threaded INSAT, then validate the trajectory.
+    InsatPlanner planner({{"heuristic_weight", 2.0},
+                          {"timeout", timeout_sec},
+                          {"min_snap", true},
+                          {"time_weight", gamma},
+                          {"hop_time", hop_time},
+                          {"flight_spacing", spacing}});
+    planner.SetFlightLimits(limits);
+    planner.SetActions(actions);
+    planner.SetStateMapKeyGenerator(stateKey);
+    planner.SetEdgeKeyGenerator(edgeKey);
+    planner.SetHeuristicGenerator(heuristic);
+    planner.SetStartState(initial);
+    planner.SetLookaheadGoal(target);
     if (!planner.Plan())
     {
         std::cerr << "No feasible trajectory found\n";
@@ -1124,7 +869,7 @@ int main(int argc, char **argv)
     const double length = action->getCost(trajectory, 0);
     if (flight.samples.cols() == 0)
         return 2;
-    const double expected = effective_gamma > 0 ? flight.objective(effective_gamma) : length;
+    const double expected = gamma > 0 ? flight.objective(gamma) : length;
     if (plan.size() < 2 || !action->isFeasible(samples, 0) ||
         !samples.col(0).isApprox(scenario_start, 1e-12) ||
         !samples.rightCols(1).isApprox(goal, 1e-12) ||
@@ -1135,27 +880,20 @@ int main(int argc, char **argv)
     std::cerr << "C = " << position(via.state_).transpose()
               << " | expansions = " << stats.num_state_expansions_
               << " | length = " << length << '\n';
-    if (effective_gamma > 0)
-        std::cerr << std::setprecision(12) << "gamma = " << effective_gamma
+    if (gamma > 0)
+        std::cerr << std::setprecision(12) << "gamma = " << gamma
                   << " | integrated squared jerk = " << flight.jerk_integral
-                  << " | g(C) = " << flight.prefix_integral + effective_gamma * flight.prefix_duration
+                  << " | g(C) = " << flight.prefix_integral + gamma * flight.prefix_duration
                   << " | J = " << stats.path_cost_ << std::endl;
-    if (repair)
-        std::cerr << "Parent prefix seed: " << (flight.repaired ? "accepted" : "cold fallback") << std::endl;
+    if (flight.repaired)
+        std::cerr << "Parent prefix seed: accepted" << std::endl;
 
-    // Module 8: Check scenario clearance, polynomial continuity, and motion bounds.
-    if (has_window && !clearWindows(samples, flight))
-        return 7;
-    if (use_min_snap)
-    {
-        if (!flight.is_min_snap || flight.max_c3_gap > 1e-6)
-            return 10;
-        std::cerr << "Interleaved MinSnap (degree 7, C^3) | snap = " << flight.snap_integral
-                  << " | jerk = " << flight.jerk_integral
-                  << " | max C^3 gap = " << flight.max_c3_gap << '\n';
-    }
-    if (cluttered && stats.num_state_expansions_ <= 5)
-        return 11;
+    // Module 8: Check polynomial continuity and motion bounds.
+    if (!flight.is_min_snap || flight.max_c3_gap > 1e-6)
+        return 10;
+    std::cerr << "Interleaved MinJerk (degree 7, C^3) | jerk = " << flight.jerk_integral
+              << " | snap = " << flight.snap_integral
+              << " | max C^3 gap = " << flight.max_c3_gap << '\n';
     const auto &data = flight.samples;
     if (data.cols() != samples.cols() || !data.allFinite() ||
         flight.bounds.speed > limits.speed + 1e-9 ||
@@ -1167,77 +905,19 @@ int main(int argc, char **argv)
               << " | speed, acceleration, jerk bounds = " << flight.bounds.speed << ", "
               << flight.bounds.acceleration << ", " << flight.bounds.jerk << '\n';
 
-    // Module 9: Generate flight commands and check attitude, window crossings, and actuator limits.
+    // Module 9: Generate flight commands and check actuator limits.
     std::vector<FlightCommand> controls;
-    std::vector<double> yaws(data.cols(), 0.0);
     controls.reserve(data.cols());
     double peak_rate = 0, peak_tilt = 0, min_thrust = DINF, max_thrust = 0;
-    const double total_T = data(0, data.cols() - 1);
-    const double target_yaw = 45.0 * radians;
-    const double oblique_crossing_yaw = oblique ? via.state_[5] : 0.0;
     for (Eigen::Index i = 0; i < data.cols(); ++i)
     {
-        double yaw = oblique_crossing_yaw, yaw_rate = 0.0;
-        if (yaw_mode && total_T > 0.0)
-        {
-            const double u = data(0, i) / total_T;
-            const double u2 = u * u, u3 = u2 * u;
-            yaw = target_yaw * (10.0 * u3 - 15.0 * u3 * u + 6.0 * u3 * u2);
-            yaw_rate = target_yaw * (30.0 * u2 - 60.0 * u3 + 30.0 * u3 * u) / total_T;
-        }
-        yaws[i] = yaw;
-        const auto control = (yaw_mode || oblique)
-                                 ? vehicle.command(data.col(i).segment<3>(4), data.col(i).tail<3>(), yaw, yaw_rate)
-                                 : vehicle.command(data.col(i).segment<3>(4), data.col(i).tail<3>());
-        if (i == 0 && yaw_mode)
-        {
-            const auto zero_yaw = vehicle.command(data.col(i).segment<3>(4), data.col(i).tail<3>(), 0.0, 0.0);
-            const auto ref = vehicle.command(data.col(i).segment<3>(4), data.col(i).tail<3>());
-            if (std::abs(zero_yaw.roll - ref.roll) > 1e-10 ||
-                std::abs(zero_yaw.pitch - ref.pitch) > 1e-10 ||
-                std::abs(zero_yaw.thrust - ref.thrust) > 1e-10 ||
-                (zero_yaw.body_rate - ref.body_rate).norm() > 1e-10)
-                return 8;
-        }
+        const auto control = vehicle.command(data.col(i).segment<3>(4), data.col(i).tail<3>());
         const double tilt = std::acos(std::cos(control.roll) * std::cos(control.pitch));
         peak_tilt = std::max(peak_tilt, tilt);
         peak_rate = std::max(peak_rate, control.body_rate.norm());
         min_thrust = std::min(min_thrust, control.thrust);
         max_thrust = std::max(max_thrust, control.thrust);
         controls.push_back(control);
-    }
-    if (attitude && !yaw_mode)
-    {
-        Eigen::Index index;
-        (samples.colwise() - position(via.state_)).colwise().squaredNorm().minCoeff(&index);
-        if (!samples.col(index).isApprox(position(via.state_)) ||
-            std::abs(controls[index].roll - via.state_[3]) > 1e-8 ||
-            std::abs(controls[index].pitch - via.state_[4]) > 1e-8 ||
-            (oblique && std::abs(via.state_[5] - oblique_yaw) > 1e-8))
-            return 5;
-        std::cerr << "Verified C roll/pitch" << (oblique ? "/yaw" : "") << " (deg) = "
-                  << via.state_[3] / radians << ", " << via.state_[4] / radians;
-        if (oblique)
-            std::cerr << ", " << via.state_[5] / radians;
-        std::cerr << std::endl;
-    }
-    if (multiple)
-    {
-        for (double x : {Window::spacing, 2 * Window::spacing})
-        {
-            Eigen::Index index;
-            if ((samples.row(0).array() - x).abs().minCoeff(&index) > 1e-8)
-                return 8;
-            const auto crossing = std::find_if(plan.begin(), plan.end(),
-                                               [x](const auto &entry)
-                                               { return entry.state_[0] == x; });
-            if (crossing == plan.end() || std::abs(controls[index].roll - crossing->state_[3]) > 1e-8 ||
-                std::abs(controls[index].pitch - crossing->state_[4]) > 1e-8)
-                return 9;
-            std::cerr << "Window x = " << x << " | t = " << data(0, index)
-                      << " | roll (deg) = " << controls[index].roll / radians
-                      << " | vx = " << data(1, index) << std::endl;
-        }
     }
     if (peak_rate > vehicle.max_rate + 1e-9 || peak_tilt > vehicle.max_tilt + 1e-9 ||
         min_thrust < vehicle.min_thrust - 1e-9 || max_thrust > vehicle.max_thrust + 1e-9)
@@ -1246,27 +926,17 @@ int main(int argc, char **argv)
               << "] | max tilt (deg) = " << peak_tilt * 180 / std::acos(-1.0)
               << " | max body rate (rad/s) = " << peak_rate << '\n';
 
-    // Module 10: Emit the trajectory and optional time/control columns as CSV.
-    std::cout << (timed ? "t,x,y,z,vx,vy,vz,ax,ay,az,jx,jy,jz" : "x,y,z");
-    if (commands)
-        std::cout << ",roll,pitch,yaw,thrust,wx,wy,wz";
-    std::cout << '\n'
+    // Module 10: Emit the trajectory, derivatives, and control commands as CSV.
+    std::cout << "t,x,y,z,vx,vy,vz,ax,ay,az,jx,jy,jz,roll,pitch,yaw,thrust,wx,wy,wz\n"
               << std::setprecision(15);
     for (Eigen::Index i = 0; i < samples.cols(); ++i)
     {
-        if (timed)
-            std::cout << data(0, i) << ',';
-        std::cout << samples(0, i) << ',' << samples(1, i) << ',' << samples(2, i);
-        if (timed)
-            for (int row = 1; row < data.rows(); ++row)
-                std::cout << ',' << data(row, i);
-        if (commands)
-        {
-            const auto &control = controls[i];
-            std::cout << ',' << control.roll << ',' << control.pitch << ',' << yaws[i] << ',' << control.thrust
-                      << ',' << control.body_rate.x() << ',' << control.body_rate.y()
-                      << ',' << control.body_rate.z();
-        }
-        std::cout << '\n';
+        const auto &control = controls[i];
+        std::cout << data(0, i) << ',' << samples(0, i) << ',' << samples(1, i) << ',' << samples(2, i);
+        for (int row = 1; row < data.rows(); ++row)
+            std::cout << ',' << data(row, i);
+        std::cout << ',' << control.roll << ',' << control.pitch << ",0," << control.thrust
+                  << ',' << control.body_rate.x() << ',' << control.body_rate.y()
+                  << ',' << control.body_rate.z() << '\n';
     }
 }
