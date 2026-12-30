@@ -14,10 +14,11 @@ find_package(Eigen3 REQUIRED)
 find_package(PkgConfig QUIET)
 if(PkgConfig_FOUND)
     pkg_check_modules(IPOPT QUIET ipopt)
+    pkg_check_modules(NLOPT QUIET nlopt)
 endif()
 
 add_executable(run_insat_nav_3d
-    examples/insat/quadrotor_3d/run_insat_nav_3d.cpp
+    src/quadrotor_3d/main.cpp
     src/common/State.cpp src/common/Edge.cpp src/common/insat/InsatEdge.cpp
     src/planners/Planner.cpp src/planners/GepasePlanner.cpp src/planners/EpasePlanner.cpp
     src/planners/insat/InsatPlanner.cpp src/planners/insat/PinsatPlanner.cpp)
@@ -32,7 +33,16 @@ if(IPOPT_FOUND)
     target_link_directories(run_insat_nav_3d PRIVATE ${IPOPT_LIBRARY_DIRS})
     target_link_libraries(run_insat_nav_3d PRIVATE ${IPOPT_LIBRARIES})
 else()
-    message(STATUS "IPOPT not found: building run_insat_nav_3d without NLP baseline")
+    message(STATUS "IPOPT not found: building run_insat_nav_3d without IPOPT baseline")
+endif()
+if(NLOPT_FOUND)
+    message(STATUS "NLopt found: enabling lock-free SLSQP modes in run_insat_nav_3d")
+    target_compile_definitions(run_insat_nav_3d PRIVATE HAVE_NLOPT)
+    target_include_directories(run_insat_nav_3d PRIVATE ${NLOPT_INCLUDE_DIRS})
+    target_link_directories(run_insat_nav_3d PRIVATE ${NLOPT_LIBRARY_DIRS})
+    target_link_libraries(run_insat_nav_3d PRIVATE ${NLOPT_LIBRARIES})
+else()
+    message(STATUS "NLopt not found: building run_insat_nav_3d without NLopt SLSQP baseline")
 endif()
 
 find_package(OpenCV REQUIRED)

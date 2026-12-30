@@ -3,6 +3,7 @@
 #include <common/EigenTypes.h>
 #include <planners/insat/opt/HopTimeAllocator.hpp>
 #include <planners/insat/opt/IpoptMinSnap.hpp>
+#include <planners/insat/opt/NloptMinSnap.hpp>
 #include <Eigen/Cholesky>
 #include <Eigen/Dense>
 #include <algorithm>
@@ -38,10 +39,11 @@ namespace ps
         double prefix_integral = 0;
         double prefix_duration = 0;
 
-        // Full S -> C -> G trajectory objective J = int ||snap(t)||^2 dt + gamma * T.
+        // Full S -> C -> G trajectory objective (INSAT 2021 Eq. 3 / Eq. 10):
+        // J = int ||jerk(t)||^2 dt + gamma * T.
         double objective(double gamma) const
         {
-            return snap_integral + gamma * samples(0, samples.cols() - 1);
+            return jerk_integral + gamma * samples(0, samples.cols() - 1);
         }
     };
 
@@ -221,7 +223,7 @@ namespace ps
                 if (use_hop_time_)
                 {
                     durations_ = hop_time::allocateDurations(
-                        knots_, fix_accel_, fixed_accel_, hop_gamma_, 4, stretch, 0.1);
+                        knots_, fix_accel_, fixed_accel_, hop_gamma_, 3, stretch, 0.1);
                     return;
                 }
             }
@@ -290,16 +292,18 @@ namespace ps
                 const double ws = 1.0 / std::pow(T, 7);
                 const double wj = 1.0 / std::pow(T, 5);
                 double seg_snap = 0.0;
+                double seg_jerk = 0.0;
                 for (int dim = 0; dim < Dim; ++dim)
                 {
                     const Eigen::Matrix<double, 8, 1> cd = out_coeffs[k].col(dim);
                     seg_snap += ws * (cd.transpose() * Q_snap * cd).value();
-                    out_jerk += wj * (cd.transpose() * Q_jerk * cd).value();
+                    seg_jerk += wj * (cd.transpose() * Q_jerk * cd).value();
                 }
                 out_snap += seg_snap;
+                out_jerk += seg_jerk;
                 if (k < via_)
                 {
-                    out_prefix_snap += seg_snap;
+                    out_prefix_snap += seg_jerk;
                     out_prefix_dur += T;
                 }
             }
@@ -489,15 +493,15 @@ namespace ps
                     addUnitCol(base + Dim * 3 + dim);
             }
 
-            // Assemble 1D Hessian H_1d (size 4n x 4n), then lift to 3D block Hessian H_full.
-            const Eigen::Matrix<double, 8, 8> Q_snap = normalizedSnapGram();
+            // Assemble 1D Minimum-Jerk Hessian (INSAT 2021 Eq. 3/7), then lift to 3D block Hessian H_full.
+            const Eigen::Matrix<double, 8, 8> Q_jerk = normalizedJerkGram();
             Eigen::MatrixXd H_full = Eigen::MatrixXd::Zero(total_dofs, total_dofs);
             for (size_t k = 0; k < m; ++k)
             {
                 const double T = durations_[k];
                 const Eigen::Matrix<double, 8, 8> A_inv = endpointMap(T).inverse();
-                const double weight = 1.0 / std::pow(T, 7);
-                const Eigen::Matrix<double, 8, 8> Hk = weight * (A_inv.transpose() * Q_snap * A_inv);
+                const double weight = 1.0 / std::pow(T, 5);
+                const Eigen::Matrix<double, 8, 8> Hk = weight * (A_inv.transpose() * Q_jerk * A_inv);
                 for (int r1 = 0; r1 < 8; ++r1)
                 {
                     const size_t knot1 = k + (r1 >= 4 ? 1 : 0);
@@ -719,7 +723,7 @@ namespace ps
                         timing->bounds = {bounds.speed / factor, bounds.acceleration / f2, bounds.jerk / f3};
                         timing->snap_integral = snap_integral_ / f7;
                         timing->jerk_integral = jerk_integral_ / f5;
-                        timing->prefix_integral = prefix_snap_ / f7;
+                        timing->prefix_integral = prefix_snap_ / f5;
                         timing->prefix_duration = prefix_duration_ * factor;
                         timing->max_c3_gap = maxC3Gap();
                         timing->segment_times.resize(durations_.size());
@@ -744,22 +748,55 @@ namespace ps
             solved_ = false;
         }
 
-        // Select optional COIN-OR IPOPT NLP backend:
+        // Select optional NLP backend:
         //   0 = pure-Eigen closed-form MinSnap QP (default)
         //   1 = IPOPT joint NLP optimizing both z_p and segment durations T_k
         //   2 = IPOPT fixed-T NLP optimizing z_p with HOP-allocated durations T_k
+        //   3 = NLopt LD_SLSQP joint NLP (lock-free, thread-safe)
+        //   4 = NLopt LD_SLSQP fixed-T NLP (HOP + SLSQP, lock-free)
         void setIpoptMode(int mode)
         {
             ipopt_mode_ = mode;
             solved_ = false;
         }
 
-        // Try refining the current warm-started MinSnap solution with IPOPT.
-        // Returns true if IPOPT produced a valid solution and updated coeffs_/durations_.
+        // Try refining the current warm-started MinSnap solution with IPOPT or NLopt SLSQP.
+        // Returns true if the NLP solver produced a valid solution and updated coeffs_/durations_.
         bool refineWithIpopt(const MotionLimits &limits)
         {
             if constexpr (Dim == 3)
             {
+                if (ipopt_mode_ == 3 || ipopt_mode_ == 4)
+                {
+#ifdef HAVE_NLOPT
+                    if (!solved_ || durations_.empty())
+                        return false;
+                    nlopt_opt::NloptSolveConfig cfg;
+                    cfg.optimize_time = (ipopt_mode_ == 3);
+                    cfg.gamma = hop_gamma_;
+                    cfg.v_max = limits.speed;
+                    cfg.a_max = limits.acceleration;
+                    cfg.j_max = limits.jerk;
+                    const auto res = nlopt_opt::solveMinSnap(
+                        d0_, last_M_, last_zp_, durations_, normalizedSnapGram(), cfg);
+                    if (!res.success || res.durations.size() != durations_.size())
+                        return false;
+                    durations_ = res.durations;
+                    last_zp_ = res.z_p;
+                    if (last_M_.cols() > 0)
+                        delta_d_ = last_M_ * last_zp_;
+                    else
+                        delta_d_ = Eigen::VectorXd::Zero(d0_.size());
+                    std::vector<Eigen::Vector3d> dummy_vels;
+                    buildCoeffs(1.0, coeffs_, snap_integral_, jerk_integral_,
+                                prefix_snap_, prefix_duration_, dummy_vels);
+                    solved_ = true;
+                    return true;
+#else
+                    (void)limits;
+                    return false;
+#endif
+                }
 #ifdef HAVE_IPOPT
                 if (ipopt_mode_ <= 0 || !solved_ || durations_.empty())
                     return false;
@@ -793,20 +830,138 @@ namespace ps
             return false;
         }
 
-        // Closed-form global horizon refinement for J(alpha) = snap / alpha^7 + gamma * alpha * T.
-        // Setting dJ/dalpha = 0 gives alpha* = (7 * snap / (gamma * T))^(1/8).
+        // Evaluate closed-form Minimum-Jerk QP cost J(T) = J_control(T) + gamma * sum(T_k)
+        // for INSAT 2021 Eq. (10) outer gradient descent on segment durations T_k.
+        bool evalJerkObjectiveAtDurations(const std::vector<double> &trial_T, double gamma, double &out_obj)
+        {
+            const auto saved_d = durations_;
+            const auto saved_c = coeffs_;
+            const auto saved_zp = last_zp_;
+            const auto saved_dd = delta_d_;
+            const double saved_s = snap_integral_;
+            const double saved_j = jerk_integral_;
+            const double saved_ps = prefix_snap_;
+            const double saved_pd = prefix_duration_;
+            const bool saved_solved = solved_;
+
+            durations_ = trial_T;
+            solved_ = false;
+            const bool ok = solve();
+            double sum_t = 0.0;
+            for (double t : trial_T)
+                sum_t += t;
+            out_obj = ok ? (jerk_integral_ + gamma * sum_t) : 1e30;
+
+            durations_ = saved_d;
+            coeffs_ = saved_c;
+            last_zp_ = saved_zp;
+            delta_d_ = saved_dd;
+            snap_integral_ = saved_s;
+            jerk_integral_ = saved_j;
+            prefix_snap_ = saved_ps;
+            prefix_duration_ = saved_pd;
+            solved_ = saved_solved;
+            return ok;
+        }
+
+        // INSAT 2021 Eq. (10) baseline: gradient descent on segment durations T_k
+        // with closed-form inner Minimum-Jerk QP evaluation J_control(T) = c^T A^{-T} H A^{-1} c.
+        template <typename Feasible>
+        void optimizeDurationsGradientDescent(double gamma, const MotionLimits &limits,
+                                              Feasible feasible, MatDf &full,
+                                              Eigen::Index &via, FlightTiming &best,
+                                              int max_iters = 8)
+        {
+            if (gamma <= 0.0 || durations_.empty())
+                return;
+            std::vector<double> times = best.segment_times;
+            if (times.size() != durations_.size())
+                times = durations_;
+            double best_obj = best.objective(gamma);
+            const double saved_stretch = best.stretch;
+            const bool saved_repaired = best.repaired;
+            const size_t m = times.size();
+            std::vector<double> grad(m, 0.0);
+            std::vector<double> trial(m, 0.0);
+
+            for (int iter = 0; iter < max_iters; ++iter)
+            {
+                double base_qp_obj = 0.0;
+                if (!evalJerkObjectiveAtDurations(times, gamma, base_qp_obj))
+                    break;
+
+                double g_norm2 = 0.0;
+                for (size_t k = 0; k < m; ++k)
+                {
+                    const double h = std::max(1e-3, 1e-3 * times[k]);
+                    trial = times;
+                    trial[k] += h;
+                    double fp = 0.0;
+                    if (!evalJerkObjectiveAtDurations(trial, gamma, fp))
+                    {
+                        grad[k] = 0.0;
+                        continue;
+                    }
+                    grad[k] = (fp - base_qp_obj) / h;
+                    g_norm2 += grad[k] * grad[k];
+                }
+                const double g_norm = std::sqrt(g_norm2);
+                if (g_norm < 1e-2 || !std::isfinite(g_norm))
+                    break;
+
+                bool accepted = false;
+                for (double step : {0.35, 0.175, 0.0875, 0.04375})
+                {
+                    // Normalized step in time proportional to current segment duration.
+                    for (size_t k = 0; k < m; ++k)
+                    {
+                        const double dir = -grad[k] / g_norm;
+                        trial[k] = std::max(0.1, times[k] + step * times[k] * dir);
+                    }
+                    durations_ = trial;
+                    solved_ = false;
+                    MatDf cand;
+                    Eigen::Index cand_via = 0;
+                    FlightTiming cand_timing;
+                    if (!sample(feasible, cand, cand_via, &limits, &cand_timing) ||
+                        cand_timing.stretch != 1.0)
+                        continue;
+                    const double cand_obj = cand_timing.objective(gamma);
+                    if (cand_obj + 1e-3 < best_obj)
+                    {
+                        best_obj = cand_obj;
+                        times = trial;
+                        full = std::move(cand);
+                        via = cand_via;
+                        best = std::move(cand_timing);
+                        accepted = true;
+                        break;
+                    }
+                }
+                if (!accepted)
+                    break;
+            }
+            durations_ = times;
+            solved_ = false;
+            solve();
+            best.stretch = saved_stretch;
+            best.repaired = saved_repaired;
+        }
+
+        // Closed-form global horizon refinement for J(alpha) = jerk / alpha^5 + gamma * alpha * T.
+        // Setting dJ/dalpha = 0 gives alpha* = (5 * jerk / (gamma * T))^(1/6).
         // Accepts the refined trajectory only if collision-free, dynamically feasible, and strictly lower J.
         template <typename Feasible>
         void applyClosedFormHorizonScale(Feasible feasible, MatDf &full, Eigen::Index &via,
                                          const MotionLimits &limits, FlightTiming &timing)
         {
-            if (!use_hop_time_ || hop_gamma_ <= 0.0 || timing.snap_integral <= 0.0 || timing.samples.cols() == 0)
+            if (!use_hop_time_ || hop_gamma_ <= 0.0 || timing.jerk_integral <= 0.0 || timing.samples.cols() == 0)
                 return;
             const double T = timing.samples(0, timing.samples.cols() - 1);
             if (T <= 1e-6)
                 return;
             const double alpha = std::clamp(
-                std::pow((7.0 * timing.snap_integral) / (hop_gamma_ * T), 0.125), 0.25, 4.0);
+                std::pow((5.0 * timing.jerk_integral) / (hop_gamma_ * T), 1.0 / 6.0), 0.25, 4.0);
             if (std::abs(alpha - 1.0) < 0.03)
                 return;
 
@@ -871,10 +1026,10 @@ namespace ps
                 return sample(feasible, full, via, &limits, &timing);
             }
 
-            // Optional COIN-OR IPOPT NLP mode (1: joint z_p + T, 2: fixed-T HOP + IPOPT).
+            // Optional NLP mode (1/3: joint z_p + T, 2/4: fixed-T HOP + NLP).
             if constexpr (Dim == 3)
             {
-                if (ipopt_mode_ == 1)
+                if (ipopt_mode_ == 1 || ipopt_mode_ == 3)
                 {
                     // Start joint NLP from a physically sensible duration guess (v_avg ~ 5 m/s)
                     // instead of dist/25 (which has huge snap ~ 1/T^7).
@@ -889,7 +1044,7 @@ namespace ps
                         return false;
                     return sample(feasible, full, via, &limits, &timing, true);
                 }
-                if (ipopt_mode_ == 2)
+                if (ipopt_mode_ == 2 || ipopt_mode_ == 4)
                 {
                     // Fixed-T mode: allocate durations with HOP, raise min_h if needed, then solve z_p with IPOPT.
                     const auto curves = hop_time::buildAllCurves(
@@ -946,9 +1101,9 @@ namespace ps
             {
                 if (use_hop_time_)
                 {
-                    // Build each segment's HOP cost curve ONCE and reuse it when raising min_h.
+                    // Build each segment's HOP cost curve ONCE (order 3: minimum-jerk) and reuse when raising min_h.
                     const auto curves = hop_time::buildAllCurves(
-                        knots_, fix_accel_, fixed_accel_, hop_gamma_, 4, 0.1);
+                        knots_, fix_accel_, fixed_accel_, hop_gamma_, 3, 0.1);
                     durations_.resize(curves.size());
                     for (size_t k = 0; k < curves.size(); ++k)
                         durations_[k] = curves[k].pickBest(1, 0.1);
@@ -999,6 +1154,8 @@ namespace ps
                 {
                     // Record the total stretch factor used to reach a dynamically feasible QP solution.
                     timing.stretch = stretch;
+                    if (!use_hop_time_ && ipopt_mode_ == 0 && hop_gamma_ > 0.0)
+                        optimizeDurationsGradientDescent(hop_gamma_, limits, feasible, full, via, timing);
                     return true;
                 }
                 stretch *= timing.stretch * 1.02;
@@ -1074,7 +1231,7 @@ namespace ps
                         const Eigen::Vector3d a1 = fix_accel_[i + 1] ? fixed_accel_[i + 1] : Eigen::Vector3d::Zero();
                         tail_curves.push_back(hop_time::buildSegmentCurve(
                             knots_[i], knots_[i + 1], v0, Eigen::Vector3d::Zero(), a0, a1,
-                            hop_gamma_, 4, 0.1));
+                            hop_gamma_, 3, 0.1));
                         base_tail.push_back(tail_curves.back().pickBest(1, 0.1));
                         continue;
                     }
@@ -1146,6 +1303,8 @@ namespace ps
                 {
                     timing.stretch = tail_stretch;
                     timing.repaired = true;
+                    if (!use_hop_time_ && ipopt_mode_ == 0 && hop_gamma_ > 0.0)
+                        optimizeDurationsGradientDescent(hop_gamma_, limits, feasible, full, via, timing);
                     return true;
                 }
                 tail_stretch *= timing.stretch * 1.02;

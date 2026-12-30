@@ -278,7 +278,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     <div class="card">
       <h2>Layers</h2>
-      <div class="row"><label><input type="checkbox" id="showBase" checked /><span class="swatch" style="background:var(--base)"></span>BASE (--ipopt-joint)</label></div>
+      <div class="row"><label><input type="checkbox" id="showBase" checked /><span class="swatch" style="background:var(--base)"></span>BASE (INSAT GradDesc Tᵢ)</label></div>
       <div class="row"><label><input type="checkbox" id="showHop" checked /><span class="swatch" style="background:var(--hop)"></span>HOP (--hop-time)</label></div>
       <div class="row">
         <label>Drone follows</label>
@@ -856,7 +856,7 @@ async function openBenchmark(refresh) {
     charts.innerHTML =
       makeBarChart('Runtime', items, 'ms', 'ms') +
       makeBarChart('Objective J (with T)', items, 'J', 'cost') +
-      makeBarChart('Snap Integral (no T)', items, 'snap', 'snap') +
+      makeBarChart('Jerk Integral (no T)', items, 'snap', 'snap') +
       makeBarChart('Flight Horizon T', items, 'T', 's');
     const f = (o, k, d = 1) => (o && o[k] != null) ? Number(o[k]).toFixed(d) : '-';
     body.innerHTML = items.map(it => {
@@ -1261,7 +1261,7 @@ def build_benchmark(binary: str, planner: str = "pinsat", threads: int = 8, refr
     items = []
     for cfg in discover_custom_scenes():
         common_args = ["--config", cfg["path"], "--gamma", str(cfg["gamma"])] + extra_p
-        base_args = common_args + ["--ipopt-joint", "--timeout", "60"]
+        base_args = common_args
         hop_args = common_args + ["--hop-time"]
         items.append({
             "label": cfg["name"].replace("scene_", ""),
@@ -1283,13 +1283,13 @@ def build_payload(binary: str, mode: str, gamma: float, refresh: bool = False) -
     else:
         safe_mode = (mode or "default").lstrip("-")
         common_args = ([mode] if mode else []) + (["--gamma", str(gamma)] if gamma > 0 else [])
-    cache_name = f"run_{safe_mode}_g{gamma:g}_ipopt.json"
+    cache_name = f"run_{safe_mode}_g{gamma:g}_minjerk.json"
     if not refresh:
         cached = _read_cache(cache_name)
         if cached is not None:
             cached["cached"] = True
             return cached
-    base_args = common_args + ["--ipopt-joint", "--timeout", "60"]
+    base_args = common_args
     hop_args = common_args + ["--hop-time"]
     payload = {
         "mode": mode,

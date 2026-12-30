@@ -655,6 +655,26 @@ int main(int argc, char **argv)
             ipopt_mode = 2;
             hop_time = true;
         }
+        else if (arg == "--nlopt" || arg == "--nlopt-joint")
+        {
+            if (!nlopt_opt::isAvailable())
+            {
+                std::cerr << "NLopt support not compiled in. Install libnlopt-cxx-dev and rebuild.\n";
+                return 1;
+            }
+            ipopt_mode = 3;
+            hop_time = false;
+        }
+        else if (arg == "--nlopt-fixed")
+        {
+            if (!nlopt_opt::isAvailable())
+            {
+                std::cerr << "NLopt support not compiled in. Install libnlopt-cxx-dev and rebuild.\n";
+                return 1;
+            }
+            ipopt_mode = 4;
+            hop_time = true;
+        }
         else if (arg == "--pinsat")
             use_pinsat = true;
         else if (arg == "--dump-csv")
@@ -858,10 +878,8 @@ int main(int argc, char **argv)
         std::cerr << "Usage: run_insat_nav_3d [--config file] [--timed | --flatness | --attitude | --yaw | --oblique | --window | --windows | --course | --cluttered] [--gamma positive_weight] [--hop-time] [--pinsat [--threads N]]\n";
         return 1;
     }
-    // When IPOPT is available, BASE (no --hop-time) defaults to true IPOPT joint NLP.
-    if (!hop_time && ipopt_mode == 0 && ipopt_opt::isAvailable())
-        ipopt_mode = 1;
-
+    // Default BASE (no --hop-time / no --ipopt / no --nlopt) uses the exact INSAT 2021 Eq. (10)
+    // pure-Eigen baseline: outer gradient descent on segment durations T_i + inner closed-form QP.
     const double effective_gamma = (oblique && gamma <= 0) ? 10.0 : gamma;
 
     // Module 3: Define the example vehicle and its motion limits.
@@ -1055,8 +1073,11 @@ int main(int argc, char **argv)
         const double p_dur = p_timing.samples.cols() > 0 ? p_timing.samples(0, p_timing.samples.cols() - 1) : 0.0;
         const double p_obj = effective_gamma > 0 ? p_timing.objective(effective_gamma) : 0.0;
         std::cout << "PINSAT (" << num_threads << " threads, "
-                  << (ipopt_mode == 1 ? "IPOPT-Joint" : (ipopt_mode == 2 ? "HOP+IPOPT-Fixed" : "MinSnap"))
-                  << (hop_time ? ", HOP" : ", BASE")
+                  << (ipopt_mode == 1 ? "IPOPT-Joint"
+                      : (ipopt_mode == 2 ? "HOP+IPOPT-Fixed"
+                         : (ipopt_mode == 3 ? "NLopt-SLSQP-Joint"
+                            : (ipopt_mode == 4 ? "HOP+NLopt-Fixed" : "MinJerk"))))
+                  << (hop_time ? ", HOP" : ", BASE-GradDesc")
                   << ") | time = " << ms << " ms"
                   << " | expansions = " << p_stats.num_state_expansions_
                   << " | evaluated = " << p_stats.num_evaluated_edges_

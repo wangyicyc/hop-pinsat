@@ -42,3 +42,4 @@ logs/
 __pycache__/
 
 /build-2d/
+/outputs/
